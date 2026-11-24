@@ -70,7 +70,8 @@ test("label designer edits actual paper, binding and symbols through undo and sa
   await expect(page.locator(".mr-page-list > button")).toHaveCount(2);
   await expect(page.locator('.mr-page-list > button[aria-pressed="true"]')).toContainText("产品追溯标签");
   await page.getByRole("tab", { name: "组件", exact: true }).click();
-  const codes = page.locator('.mr-canvas-component[aria-label$=" qrcode"]');
+  const codes = page.getByRole("button", { name: /^组件 \d+ · 二维码(?: · |$)/ });
+  await expect(codes.first()).toBeVisible();
   const previousCodes = await codes.count();
   await page.getByRole("button", { name: "添加内容", exact: true }).click();
   await page.getByRole("dialog", { name: "添加到当前版面", exact: true })

@@ -63,6 +63,7 @@ export async function openFileReportDocumentStore(options: FileReportDocumentSto
   };
   const guard = async () => { if (!await ownsLock()) throw new ReportDocumentError("closed", "文档存储写入锁已失效"); };
   let pending = Promise.resolve(), closed = false;
+  let closePromise: Promise<void> | undefined;
   const serialize = <T>(run: () => Promise<T>): Promise<T> => {
     if (closed) return Promise.reject(new ReportDocumentError("closed", "文档存储已关闭"));
     // The shared core serializes I/O and captures caller inputs synchronously before its first await.
@@ -94,6 +95,16 @@ export async function openFileReportDocumentStore(options: FileReportDocumentSto
     fail: (...args) => serialize(() => store.fail(...args)),
     read: (...args) => serialize(() => store.read(...args)),
     readPage: (...args) => serialize(() => store.readPage(...args)), remove: (...args) => serialize(() => store.remove(...args)),
-    close: async () => { if (closed) return; closed = true; await pending; await lock.close(); if (await ownsLock()) await fs.unlink(lockFile); }
+    close: () => {
+      if (!closePromise) {
+        closed = true;
+        closePromise = (async () => {
+          await pending;
+          await lock.close();
+          if (await ownsLock()) await fs.unlink(lockFile);
+        })();
+      }
+      return closePromise;
+    }
   };
 }

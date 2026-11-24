@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { resolveFontSize } from "../render/style";
-import { computed, ref } from "vue";
+import { computed } from "vue";
 import type { DatasetContract, DatasetRows, ReportTemplate, TemplateComponent } from "@agile-team/mach-report";
 import ChartBindingInspector from "./ChartBindingInspector.vue";
 import ComponentDataBinding from "./ComponentDataBinding.vue";
 import CodeComponentInspector from "./CodeComponentInspector.vue";
+import CanvasImageInspector from "./CanvasImageInspector.vue";
 import AlignmentControl from "./AlignmentControl.vue";
 import { componentGeometry, type CanvasGeometry } from "./canvas-commands";
 import {
@@ -26,8 +27,7 @@ const emit = defineEmits<{
   (event: "geometry", value: CanvasGeometry): void;
   (event: "patch", value: Record<string, unknown>): void;
 }>();
-const m = computed(() => ({ ...TEMPLATE_EDITOR_MESSAGES, ...props.messages })),
-  error = ref("");
+const m = computed(() => ({ ...TEMPLATE_EDITOR_MESSAGES, ...props.messages }));
 const dimensions = ["leftMm", "topMm", "widthMm", "heightMm"] as const;
 const labels = computed(() => [
   m.value.leftPosition,
@@ -59,38 +59,10 @@ const alignLabels = computed(() => ({
 function input(event: Event): string {
   return (event.target as HTMLInputElement).value;
 }
-function setImage(imageData: string): void {
+function setImage(imageData: string | undefined): void {
   const meta = { ...props.component.meta };
   delete meta.designerPlaceholder;
   emit("patch", { imageData, meta });
-}
-async function upload(event: Event): Promise<void> {
-  const target = event.target as HTMLInputElement,
-    file = target.files?.[0];
-  if (!file) return;
-  error.value = "";
-  const selected = props.component;
-  try {
-    if (
-      file.size > 4 * 1024 * 1024 ||
-      !["image/png", "image/jpeg"].includes(
-        file.type,
-      )
-    )
-      throw new Error(m.value.imageBudget);
-    const reader = new FileReader();
-    const data = await new Promise<string>((resolve, reject) => {
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-    if (!props.disabled && props.component === selected)
-      setImage(data);
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause);
-  } finally {
-    target.value = "";
-  }
 }
 </script>
 <template>
@@ -105,21 +77,7 @@ async function upload(event: Event): Promise<void> {
           @change="emit('patch', { text: input($event) })"
         />
       </label>
-      <template v-if="component.kind === 'image' && !component.binding">
-        <label>{{ m.imageSource
-          }}<textarea
-            rows="2"
-            :value="component.imageData"
-            @change="setImage(input($event))"
-          /></label><label class="mr-component-upload">{{ m.imageUpload
-          }}<input
-            type="file"
-            accept="image/png,image/jpeg"
-            :aria-label="m.imageUpload"
-            @change="upload"
-        /></label>
-        <p v-if="error" role="alert">{{ error }}</p>
-      </template>
+      <CanvasImageInspector v-if="component.kind === 'image' && !component.binding" :component="component" :disabled="disabled" :messages="m" @change="setImage" />
       <CodeComponentInspector v-if="component.kind === 'barcode' || component.kind === 'qrcode'" :component="component" :disabled="disabled" :messages="m" @change="emit('patch', { code: $event, imageData: undefined })" />
       <label v-if="component.kind === 'list'">{{ m.listDataset
         }}<input
@@ -270,12 +228,5 @@ async function upload(event: Event): Promise<void> {
   border-bottom: 0;
   margin-top: 10px;
   margin-bottom: 0;
-}
-.mr-component-upload input {
-  font-size: 10px;
-}
-.mr-component-properties [role="alert"] {
-  color: var(--mrp-error-fg, #b91c1c);
-  font-size: 11px;
 }
 </style>

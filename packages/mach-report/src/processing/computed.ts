@@ -224,17 +224,9 @@ function scopeRows(
   definition: ComputedField,
 ): (row: Record<string, unknown>) => readonly Record<string, unknown>[] {
   if (definition.scope === "dataset") return () => rows;
-  if (definition.scope !== "group") {
-    const singletons = new WeakMap<object, Record<string, unknown>[]>();
-    return (row) => {
-      let value = singletons.get(row);
-      if (!value) {
-        value = [row];
-        singletons.set(row, value);
-      }
-      return value;
-    };
-  }
+  // Each column pass visits every copied row once. Retaining these single-use
+  // scope arrays in a WeakMap adds a lookup and entry without any reuse.
+  if (definition.scope !== "group") return (row) => [row];
   const groups = new Map<string, Record<string, unknown>[]>(),
     keys = new WeakMap<object, string>();
   for (const row of rows) {

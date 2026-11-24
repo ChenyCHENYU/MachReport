@@ -140,13 +140,14 @@ export function useMachReport(): MachReportHandle {
     get pendingLocalChanges() { return currentState().pendingLocalChanges ?? false; },
     get task() { return currentState().task ?? null; },
     get diagnostics() { return currentState().diagnostics ?? []; },
+    get diagnosticSummary() { return currentState().diagnosticSummary; },
     get reportIds() { return currentState().reportIds ?? []; },
     get params() { return currentState().params ?? {}; },
     get canUndo() { return currentState().canUndo ?? false; },
     get canRedo() { return currentState().canRedo ?? false; },
     get changeCount() { return currentState().changeCount ?? 0; },
     get selection() { return currentState().selection ?? null; }
-  });
+  } satisfies Record<keyof MachReportState, unknown>);
   function getController(): MachReportController {
     if (!instance.value) {
       throw new MachReportError("config", "报表预览尚未挂载，请在 ready 后调用控制器");

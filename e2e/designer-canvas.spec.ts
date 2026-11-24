@@ -249,8 +249,11 @@ test("设计器列排序/显隐/拖宽、多层表头合并拆分与组件命令
     (window as CanvasWindow).__canvasFixture.document.template.pages
       .reduce((count, page) => count + page.components.length, 0),
   )).toBe(3);
-  await expect(root.locator('.mr-canvas-component.is-selected[aria-label$=" image"]')).toBeVisible();
-  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1EAAAAASUVORK5CYII=";
+  const selectedImage = root.getByRole("button", { name: /^组件 \d+ · 图片$/ });
+  await expect(selectedImage).toBeVisible();
+  await expect(selectedImage).toHaveAttribute("aria-pressed", "true");
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4XmNQTX79HwAElwJz6kLp8wAAAABJRU5ErkJggg==";
+  await root.locator(".mr-image-source > summary").click();
   const source = root.getByLabel("图片地址或 data URI", { exact: true });
   await source.fill(png);
   await source.press("Tab");
@@ -296,7 +299,7 @@ test("画布适宽适页、多选对齐与位置锁保持模板和视口一致",
   await root.getByRole("combobox", { name: "对齐选区" }).selectOption("left");
   const lefts = await page.evaluate(() => (window as CanvasWindow).__canvasFixture.document.template.pages[0]!.components.map(item => item.leftMm));
   expect(lefts[0]).toBe(lefts[1]);
-  await root.getByRole("button", { name: "锁定位置", exact: true }).click();
+  await root.getByRole("button", { name: "锁定组件", exact: true }).click();
   await expect(root.locator(".mr-canvas-component.is-locked")).toHaveCount(2);
   const before = await page.evaluate(() => (window as CanvasWindow).__canvasFixture.changes);
   await root.locator('[data-canvas-component="0"]').focus(); await page.keyboard.press("ArrowRight");

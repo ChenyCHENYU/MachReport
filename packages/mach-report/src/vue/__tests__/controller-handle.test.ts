@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
-import { defineComponent, h } from "vue";
-import { useMachReport, type MachReportController } from "../controller";
+import { defineComponent, h, shallowRef } from "vue";
+import { useMachReport, type MachReportController, type MachReportState } from "../controller";
 import { MachReportError } from "../errors";
 
 function controller(): MachReportController {
@@ -79,5 +79,20 @@ describe("useMachReport 父组件入口", () => {
     expect(api.exportAs).toHaveBeenCalledWith("xlsx");
     wrapper.unmount();
     expect(report.ready.value).toBe(false);
+  });
+
+  it("诊断摘要与当前控制器同步，保留截断计数，卸载后不返回旧快照", () => {
+    const report = useMachReport();
+    const { state } = report;
+    expect(state.diagnosticSummary).toBeUndefined();
+    const current = shallowRef<MachReportState>({ ...state, diagnosticSummary: { total: 210, counts: { layout: 210 }, entries: [], omitted: 10 } });
+    report.ref({ ...controller(), get state() { return current.value; } });
+    expect(state.diagnosticSummary).toBe(current.value.diagnosticSummary);
+    current.value = { ...current.value, diagnosticSummary: { total: 0, counts: {}, entries: [], omitted: 0 } };
+    expect(state.diagnosticSummary).toEqual({ total: 0, counts: {}, entries: [], omitted: 0 });
+    report.ref(controller());
+    expect(state.diagnosticSummary).toBeUndefined();
+    report.ref(null);
+    expect(state.diagnosticSummary).toBeUndefined();
   });
 });

@@ -31,6 +31,5 @@
 .mrp-settings-feature { border:1px solid var(--mrp-toolbar-border); padding:14px; border-radius:10px; margin:14px 0; background:color-mix(in srgb,var(--mrp-btn-active-bg) 3%,var(--mrp-toolbar-bg)); }
 .mrp-settings-panel footer { display:flex; align-items:center; gap:10px; border-top:1px solid var(--mrp-toolbar-border); padding:12px 22px; }
 .mrp-settings-panel footer button { font-size:11px; white-space:nowrap; }
-.mrp-settings-panel footer span { font-size:10px; color:var(--mrp-btn-fg); margin-left:auto; }
 @media(prefers-reduced-motion:reduce) { .mrp-settings-option input,.mrp-settings-option input::before { transition:none; } }
 @media(max-width:480px) { .mrp-settings-backdrop { padding:8px; } .mrp-settings-header { padding:16px; } .mrp-settings-tabs { margin:0 16px 12px; } .mrp-settings-content { padding:0 16px 14px; } .mrp-settings-panel footer { padding:10px 16px; } }

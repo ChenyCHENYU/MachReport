@@ -16,6 +16,11 @@ function run(command, arguments_, cwd = scratch) {
   return result.stdout.trim();
 }
 try {
+  const nodeVersion = run(node, ["--version"]);
+  const nodeMajor = Number(nodeVersion.slice(1).split(".")[0]);
+  if (args.client !== undefined && !["true", "false"].includes(args.client)) throw new Error("--client must be true or false");
+  const checkClient = args.client === "true" || args.client === undefined && nodeMajor >= 22;
+  if (checkClient && nodeMajor < 22) throw new Error("Mounted client compatibility checks require Node.js 22+; use --client=false for the Node 18/20 SSR matrix");
   if (!args.archive) run("pnpm", ["--filter", "@agile-team/mach-report", "pack", "--pack-destination", scratch], root);
   const archive = args.archive ? resolve(args.archive) : resolve(scratch, readdirSync(scratch).find((name) => name.endsWith(".tgz")) ?? "missing.tgz");
   run("tar", ["-xzf", archive]);
@@ -24,7 +29,7 @@ try {
   // 最低peer使用真实安装版本；无参数时只核验本机已有版本，不伪装已测矩阵。
   if (args.vue) {
     writeFileSync(resolve(scratch, "package.json"), JSON.stringify({ private: true, type: "module" }));
-    run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--package-lock=false", `vue@${args.vue}`, `@vue/server-renderer@${args.vue}`, `typescript@${manifest.devDependencies?.typescript ?? "^5.9.0"}`, `@types/node@${manifest.dependencies?.["@types/node"] ?? "^22.12.0"}`, "--registry=https://registry.npmjs.org"]);
+    run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--package-lock=false", `vue@${args.vue}`, `@vue/server-renderer@${args.vue}`, `typescript@${manifest.devDependencies?.typescript ?? "^5.9.0"}`, `@types/node@${manifest.dependencies?.["@types/node"] ?? "^22.12.0"}`, ...(checkClient ? ["happy-dom@20.8.9"] : []), "--registry=https://registry.npmjs.org"]);
     compilerRequire = createRequire(resolve(scratch, "package.json"));
   } else {
     mkdirSync(resolve(scratch, "node_modules"), { recursive: true });
@@ -32,6 +37,7 @@ try {
     symlinkSync(dirname(vuePackage), resolve(scratch, "node_modules/vue"), "dir");
     mkdirSync(resolve(scratch, "node_modules/@vue"), { recursive: true });
     symlinkSync(dirname(createRequire(vuePackage).resolve("@vue/server-renderer/package.json")), resolve(scratch, "node_modules/@vue/server-renderer"), "dir");
+    if (checkClient) symlinkSync(dirname(require.resolve("happy-dom/package.json")), resolve(scratch, "node_modules/happy-dom"), "dir");
   }
   mkdirSync(resolve(scratch, "node_modules/@agile-team"), { recursive: true });
   symlinkSync(resolve(scratch, "package"), resolve(scratch, "node_modules/@agile-team/mach-report"), "dir");
@@ -44,7 +50,7 @@ try {
   writeFileSync(resolve(scratch, "consumer.mts"), `
 import { ReportDocumentPreview, type ReportDocumentSource, ReportPreview, createProviderEditing, defineMachReportConfig, machReportPlugin, type ReportEditHistoryOptions, type ReportPreviewTask, type MachReportController, type MachReportTheme } from '@agile-team/mach-report/vue';
 import { createApp } from 'vue';
-import { ReportTemplateEditor, ExcelBindingWizard, RuleEditor, TemplateReviewPanel, type TemplateDraftStorage } from '@agile-team/mach-report/designer';
+import { ReportTemplateEditor, ExcelBindingWizard, RuleEditor, TemplateReviewPanel, type TemplateDraftStorage, type TemplateEditorMessages } from '@agile-team/mach-report/designer';
 import { createReportRuntime, type ReportRuntimeInput } from '@agile-team/mach-report/server';
 import { createNodeAutoReportExporter } from '@agile-team/mach-report/server/node';
 import type { XlsxStreamColumn } from '@agile-team/mach-report/xlsx/node';
@@ -78,6 +84,12 @@ preview.reload(); preview.getChanges?.(); preview.focusField?.({field:'name'});
 preview.gotoPage('2');
 declare const document: ReportTemplateDocument;
 const editorProps: InstanceType<typeof ReportTemplateEditor>['$props'] = { modelValue: document };
+// Existing complete message dictionaries do not acquire new required action labels.
+type PreviousEditorMessages = Omit<TemplateEditorMessages, 'undoAction' | 'redoAction' | \`history\${string}\` | \`arrange\${string}\` | \`image\${string}\`>;
+declare const previousEditorMessages: PreviousEditorMessages;
+const compatibleEditorMessages: TemplateEditorMessages = previousEditorMessages;
+const translatedActions: Partial<TemplateEditorMessages> = { historyColumnWidth: 'column sizing', undoAction: 'Undo {action}' };
+void [compatibleEditorMessages, translatedActions];
 const draftStorage: TemplateDraftStorage = {
   scope: 'compat:account', rememberView: true,
   adapter: { read: () => null, write: () => {}, remove: () => {} },
@@ -237,6 +249,10 @@ console.log('ESM, runtime, real PDF/XLSX, Vue SSR OK');
 `);
   console.log(run(node, ["smoke.cjs"]));
   console.log(run(node, ["smoke.mjs"]));
+  if (checkClient) {
+    writeFileSync(resolve(scratch, "compat-client.mjs"), readFileSync(resolve(root, "scripts/compat-client.mjs"), "utf8"));
+    console.log(run(node, ["compat-client.mjs"]));
+  }
   const localRequire = createRequire(resolve(scratch, "package.json"));
-  console.log(JSON.stringify({ node: run(node, ["--version"]), vue: JSON.parse(readFileSync(localRequire.resolve("vue/package.json"), "utf8")).version, matrix: "only this pair was executed, strict declarations included" }));
+  console.log(JSON.stringify({ node: nodeVersion, vue: JSON.parse(readFileSync(localRequire.resolve("vue/package.json"), "utf8")).version, mountedClient: checkClient ? "happy-dom" : "not-run", matrix: "only this pair was executed, strict declarations included" }));
 } finally { rmSync(scratch, { recursive: true, force: true }); }

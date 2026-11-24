@@ -62,7 +62,7 @@ test("标签工作台只配置一次主题，设计与打印预览连续且纸�
   await root.getByRole("button", { name: "设计标签", exact: true }).click();
   await expect(root.locator(".mr-designer")).toHaveCSS("background-color", "rgb(23, 34, 53)");
   await expect(root.locator(".mr-canvas-paper")).toHaveCSS("background-color", "rgb(255, 255, 255)");
-  await expect(root.locator('.mr-canvas-component[aria-label$=" qrcode"]').first()).toBeVisible();
+  await expect(root.getByRole("button", { name: /^组件 \d+ · 二维码(?: · |$)/ }).first()).toBeVisible();
   await page.screenshot({ path: info.outputPath("label-designer-dark.png"), animations: "disabled", fullPage: true });
   await root.locator(".mr-label-bar").getByRole("button", { name: "打印预览", exact: true }).click();
   await expect(root.locator(".mrp-pagination")).toContainText("1 / 4");

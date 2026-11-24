@@ -2,6 +2,7 @@ import { computed, ref, type Ref } from "vue";
 import { resolveConfig, useMachReportConfig, type MachReportDefaults, type MachReportMessages } from "../config";
 import { REPORT_EXPORT_FORMATS, type ReportEmptyState, type ReportInteractionOptions, type ReportPreviewPreferences } from "../tools";
 import { usePreviewTools } from "./usePreviewTools";
+import { usePreviewRefresh } from "./usePreviewRefresh";
 
 type PreviewConfigProps = Readonly<MachReportDefaults & { preset?: string; emptyState?: boolean | ReportEmptyState }>;
 /** Centralize precedence and capability intersection; preferences never grant permissions. */
@@ -23,7 +24,7 @@ export function usePreviewConfiguration(props: PreviewConfigProps, wideReport: R
   const effectiveOutput = computed(() => ({ ...resolved.value.output, ...props.output }));
   const toolbarOptions = computed(() => ({ ...resolved.value.toolbar, ...props.toolbar }));
   const effectiveInteraction = computed(() => ({ ...resolved.value.interaction, ...props.interaction, ...sessionInteraction.value }));
-  const effectiveRefresh = computed(() => ({ ...resolved.value.refresh, ...props.refresh }));
+  const effectiveRefresh = usePreviewRefresh(() => ({ ...resolved.value.refresh, ...props.refresh }));
   const unavailableReasons = computed(() => ({ ...resolved.value.toolbar.unavailableReasons, ...props.toolbar?.unavailableReasons }));
   const effectivePreferences = computed(() => props.preferences ?? resolved.value.preferences);
   const effectiveAssets = computed(() => props.assets ?? resolved.value.assets);

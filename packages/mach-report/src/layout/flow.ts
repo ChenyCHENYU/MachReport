@@ -25,19 +25,17 @@ function validateBandContents(selected: readonly TemplateComponent[], band: Repo
     if (component.topMm < band.topMm - 0.001 || bottom > band.topMm + band.heightMm + 0.001) throw new Error("流式分段应完整包含其组件的原始纵向范围");
   }
 }
-/** Explicit bands avoid guessing whether two free-positioned components should move together. */
-export function reportFlowGroups(components: TemplateComponent[], flow?: ReportPageFlow): ReportFlowGroup[] {
-  if (!flow) return components.map(component => ({ components: [component] }));
-  // Anchors are placed separately and are outside the flow's component-id namespace.
-  const byId = new Map(components.filter(component => !flowAnchor(component)).map(component => [reportFlowComponentId(component), component]));
-  return flow.bands.map(band => ({ band, components: band.componentIds.map(id => {
-    const component = byId.get(id);
-    if (!component) throw new Error(`流式区域引用不存在的组件：${id}`);
-    return component;
-  }) }));
-}
 /** Runtime guard also protects callers that bypass persisted-template validation. */
 export function validateReportPageFlow(components: TemplateComponent[], flow: ReportPageFlow): void {
+  validateFlow(components, flow);
+}
+/** Internal layout path reuses the membership index and arrays built by validation. */
+export function validatedReportFlowGroups(components: TemplateComponent[], flow: ReportPageFlow): ReportFlowGroup[] {
+  const groups: ReportFlowGroup[] = [];
+  validateFlow(components, flow, groups);
+  return groups;
+}
+function validateFlow(components: TemplateComponent[], flow: ReportPageFlow, groups?: ReportFlowGroup[]): void {
   if (!flow || !Array.isArray(flow.bands) || !flow.bands.length || flow.bands.length > 10_000) throw new Error("流式排版应包含 1–10000 个区域");
   const expected = new Map<string, TemplateComponent>(), seen = new Set<string>();
   for (const component of components) {
@@ -46,10 +44,10 @@ export function validateReportPageFlow(components: TemplateComponent[], flow: Re
     if (!id || expected.has(id)) throw new Error("流式排版组件应具有唯一标识");
     expected.set(id, component);
   }
-  validateBands(flow, expected, seen);
+  validateBands(flow, expected, seen, groups);
   if (seen.size !== expected.size) throw new Error("流式排版必须显式包含每个非锚点组件");
 }
-function validateBands(flow: ReportPageFlow, expected: ReadonlyMap<string, TemplateComponent>, seen: Set<string>): void {
+function validateBands(flow: ReportPageFlow, expected: ReadonlyMap<string, TemplateComponent>, seen: Set<string>, groups?: ReportFlowGroup[]): void {
   let previousBottom = -Infinity;
   for (const band of flow.bands) {
     if (!Number.isFinite(band.topMm) || !Number.isFinite(band.heightMm) || band.topMm < 0 || band.heightMm <= 0 || band.topMm < previousBottom - 0.001) throw new Error("流式区域应按原始位置排序，尺寸有效且不重叠");
@@ -62,6 +60,7 @@ function validateBands(flow: ReportPageFlow, expected: ReadonlyMap<string, Templ
       selected.push(component);
     }
     validateBandContents(selected, band);
+    groups?.push({ band, components: selected });
     previousBottom = band.topMm + band.heightMm;
   }
 }

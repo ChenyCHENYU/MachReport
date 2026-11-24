@@ -12,7 +12,6 @@ import {
   parseReportTemplate,
   ReportTemplateError,
   serializeReportTemplate,
-  validateReportTemplateDocument,
   type DatasetRows,
   type DatasetContract,
   type ReportTemplateFixture,
@@ -24,10 +23,11 @@ import {
   type MachReportDefaults,
 } from "@agile-team/mach-report/vue";
 import { useTemplateColumns } from "./useTemplateColumns";
-import { copyTemplateDocumentSnapshot, useTemplateDocumentSnapshot } from "./template-document-snapshot";
+import { copyTemplateDocumentSnapshot, useTemplateDocumentState } from "./template-document-snapshot";
 import { stringifyValidatedTemplate } from "../source/template-serialization";
 import { useTemplateHistory, type TemplateHistoryContext } from "./useTemplateHistory";
-import { restoreTemplateHistoryDocument, serializeTemplateHistory, type TemplateHistoryState } from "./template-history-state";
+import { toolHistoryAction, type TemplateHistoryAction } from "./history-actions";
+import { restoreTemplateHistoryDocument, serializeTemplateHistoryDocument, serializeTemplateHistoryParts, type TemplateHistoryState } from "./template-history-state";
 import {
   useTemplateDiscard,
   type TemplateEditorBeforeDiscard,
@@ -124,7 +124,8 @@ export function useTemplateEditor(
   ) => void,
 ) {
   const draft = ref(parseReportTemplate(props.modelValue));
-  const documentSnapshot = useTemplateDocumentSnapshot(draft);
+  const documentState = useTemplateDocumentState(draft);
+  const documentSnapshot = documentState.snapshot;
   const copyDraft = () => copyTemplateDocumentSnapshot(documentSnapshot.value);
   const initialJson = documentSnapshot.value.json;
   if (initialJson === undefined) throw new ReportTemplateError(documentSnapshot.value.validation.errors);
@@ -164,10 +165,10 @@ export function useTemplateEditor(
   let restoringHistory = false;
   let documentFramePending = false;
   let jsonHistoryRevision: { revision?: string } | undefined;
-  const toolDrafts = provideTemplateToolDrafts(setToolPending, () => {
+  const toolDrafts = provideTemplateToolDrafts(setToolPending, tool => {
     if (restoringHistory) return;
     if (documentFramePending) history.amend(snapshot(), historyView?.read());
-    else history.record(snapshot(), historyView?.read());
+    else history.record(snapshot(), historyView?.read(), undefined, toolHistoryAction(tool));
   });
   const pendingLocalChanges = computed(
     () => dirty.value || json.value !== appliedJson.value || toolPending.value || !!columns.fieldChange.value,
@@ -175,7 +176,8 @@ export function useTemplateEditor(
   // A validated plain copy avoids walking Vue proxies again for history. Invalid
   // local input still uses the raw draft so undo can restore the unfinished edit.
   const historyDocument = computed(() => documentSnapshot.value.json === undefined ? draft.value : copyDraft());
-  const historySnapshot = computed(() => serializeTemplateHistory(historyDocument.value, toolDrafts.records.value,
+  const historyDocumentPart = computed(() => serializeTemplateHistoryDocument(historyDocument.value));
+  const historySnapshot = computed(() => serializeTemplateHistoryParts(historyDocumentPart.value, toolDrafts.records.value,
     jsonPending.value ? { text: json.value, revision: jsonHistoryRevision ? jsonHistoryRevision.revision : draft.value.revision } : undefined));
   const snapshot = () => historySnapshot.value;
   const history = useTemplateHistory(snapshot());
@@ -297,7 +299,7 @@ export function useTemplateEditor(
     clearTimeout(previewTimer);
   });
 
-  function changed(group?: string): void {
+  function changed(group?: string, action: TemplateHistoryAction = "historyTemplate"): void {
     changeGroup = group;
     documentFramePending = true;
     queueMicrotask(() => { documentFramePending = false; });
@@ -312,25 +314,18 @@ export function useTemplateEditor(
     }
     // Navigation itself is not an edit; each frame retains this operation's
     // before/after coordinates independently from adjacent edits on other pages.
-    if (history.record(snapshot(), historyView?.read(), group)) historyViewRevision.value++;
+    if (history.record(snapshot(), historyView?.read(), group, action)) historyViewRevision.value++;
   }
   function transaction(
     change: (document: ReportTemplateDocument) => void,
+    action: TemplateHistoryAction = "historyTemplate",
   ): boolean {
     if (!canEdit()) return false;
     try {
       const candidate = copyDraft();
       change(candidate);
-      const result = validateReportTemplateDocument(candidate);
-      if (!result.ok)
-        throw new Error(
-          result.errors
-            .map((issue) => `${issue.path}: ${issue.message}`)
-            .join("\n"),
-        );
-      stringifyValidatedTemplate(candidate);
-      draft.value = candidate;
-      changed();
+      documentState.replace(candidate);
+      changed(undefined, action);
       return true;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -346,6 +341,7 @@ export function useTemplateEditor(
   }
   async function replaceDocument(
     value: ReportTemplateDocument,
+    action: TemplateHistoryAction = "historyTemplate",
   ): Promise<boolean> {
     if (!canEdit()) return false;
     try {
@@ -356,7 +352,7 @@ export function useTemplateEditor(
       draft.value = candidate;
       selected.value = 0;
       columns.clearSelection();
-      changed();
+      changed(undefined, action);
       return true;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -366,12 +362,12 @@ export function useTemplateEditor(
   function setName(value: string): void {
     if (!canEdit()) return;
     draft.value.name = value;
-    changed("document:name");
+    changed("document:name", "historyName");
   }
   function setDescription(value: string): void {
     if (!canEdit()) return;
     draft.value.description = value;
-    changed("document:description");
+    changed("document:description", "historyDescription");
   }
   function applyJson(): void {
     if (props.readonly || blocked.value) return;
@@ -388,7 +384,7 @@ export function useTemplateEditor(
       draft.value = document;
       selected.value = 0;
       columns.clearSelection();
-      changed();
+      changed(undefined, "historyJson");
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
     }
@@ -402,7 +398,7 @@ export function useTemplateEditor(
   function moveHistory(delta: -1 | 1): void {
     if (blocked.value || props.readonly) return;
     // A new JSON edit after undo starts a fresh history branch.
-    history.record(snapshot(), historyView?.read());
+    history.record(snapshot(), historyView?.read(), undefined, "historyJson");
     const frame = history.move(delta);
     if (!frame) return;
     discard.cancel();
@@ -516,6 +512,11 @@ export function useTemplateEditor(
   const canRedo = computed(
     () => history.canRedo.value && snapshot() === history.current.value,
   );
+  const undoAction = computed(() => {
+    const action = snapshot() !== history.current.value ? "historyJson" : history.undoAction.value;
+    return action ? messages.value[action] : undefined;
+  });
+  const redoAction = computed(() => canRedo.value && history.redoAction.value ? messages.value[history.redoAction.value] : undefined);
   return {
     ...columns,
     recovery,
@@ -530,6 +531,8 @@ export function useTemplateEditor(
     originalDocument: computed(() => parseReportTemplate(original.value)),
     canUndo,
     canRedo,
+    undoAction,
+    redoAction,
     undo: () => moveHistory(-1),
     redo: () => moveHistory(1),
     pendingLocalChanges,

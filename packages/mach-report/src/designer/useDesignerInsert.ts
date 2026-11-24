@@ -236,7 +236,7 @@ export function useDesignerInsert(
             page.widthMm,
             list.leftMm + list.widthMm + (page.marginRightMm ?? 0),
           );
-      })
+      }, "historyColumnAdd")
     ) {
       inspector.section.value = "fields";
       inspector.activate(editor.activeList.value!.columns.length - 1);
@@ -257,7 +257,7 @@ export function useDesignerInsert(
         pageCount: source.template.pages.length, nextPageCount: proposal.document.template.pages.length,
         copies: labelCopies(source, datasets()), repeat: !!source.template.repeat, batch: proposal,
         commit: () => {
-          if (!editor.transaction(document => { document.template = proposal.document.template; })) return;
+          if (!editor.transaction(document => { document.template = proposal.document.template; }, "historyColumnAdd")) return;
           workspace.canvasPage.value = proposal.pageIndex;
           workspace.canvas.selections.value = proposal.selections.filter(item => item.pageIndex === proposal.pageIndex);
           workspace.canvas.selection.value = proposal.selections.at(-1);
@@ -298,7 +298,7 @@ export function useDesignerInsert(
           target = page.components[location.componentIndex];
         if (target?.kind === "list" && !page.flow)
           removeCanvasColumn(target, index, page.layout === "wide");
-      })
+      }, "historyColumnRemove")
     ) {
       notice.value = "";
       inspector.activate(

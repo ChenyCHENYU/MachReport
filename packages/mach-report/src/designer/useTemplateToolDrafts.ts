@@ -6,7 +6,7 @@ interface ToolBridge {
   epoch: { value: number };
 }
 const toolBridge: InjectionKey<ToolBridge> = Symbol("mach-report:tool-drafts");
-export function provideTemplateToolDrafts(onPending: (tool: string, pending: boolean) => void, onChange?: () => void) {
+export function provideTemplateToolDrafts(onPending: (tool: string, pending: boolean) => void, onChange?: (tool: string) => void) {
   const records = ref<Record<string, TemplateToolDraft>>({}), epoch = ref(0);
   const bridge: ToolBridge = {
     epoch,
@@ -19,7 +19,7 @@ export function provideTemplateToolDrafts(onPending: (tool: string, pending: boo
       records.value = next;
       const tool = key.split(":")[0]!;
       onPending(tool, Object.keys(next).some(item => item.split(":")[0] === tool));
-      onChange?.();
+      onChange?.(tool);
     },
   };
   provide(toolBridge, bridge);
@@ -55,10 +55,11 @@ export function useTemplateToolDraft(options: {
     } finally { restoring = false; }
   };
   watch(() => [options.key(), bridge.epoch.value] as const, restore, { immediate: true, flush: "post" });
-  const stop = watch([options.pending, options.snapshot], () => {
+  const stop = watch([options.pending, options.snapshot], ([pending, snapshot]) => {
     if (restoring) return;
-    if (!options.pending()) clean = { key: options.key(), baseline: options.baseline(), value: options.snapshot() };
-    bridge.write(options.key(), options.pending() ? { baseline: options.baseline(), value: options.snapshot() } : undefined);
+    const key = options.key();
+    if (!pending) clean = { key, baseline: options.baseline(), value: snapshot };
+    bridge.write(key, pending ? { baseline: options.baseline(), value: snapshot } : undefined);
   }, { flush: "post" });
   onBeforeUnmount(stop);
 }

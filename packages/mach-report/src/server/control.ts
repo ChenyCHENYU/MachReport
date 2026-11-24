@@ -41,7 +41,14 @@ export async function controlled<T>(signal: AbortSignal | undefined, timeoutMs: 
       rejectAbort = () => { try { throwIfAborted(controller.signal); } catch (error) { reject(error); } };
       controller.signal.addEventListener("abort", rejectAbort, { once: true });
     });
-    const value = await Promise.race([run(controller.signal), cancelled]);
+    let running: Promise<T>;
+    try { running = run(controller.signal); }
+    catch (error) {
+      // A callback may synchronously abort and then throw before race can observe cancellation.
+      void cancelled.catch(() => {});
+      throw error;
+    }
+    const value = await Promise.race([running, cancelled]);
     throwIfAborted(controller.signal);
     if (timeoutMs !== undefined && Date.now() - started > timeoutMs) throw new ReportRuntimeError("timeout", `报表执行超过 ${timeoutMs}ms`);
     return value;

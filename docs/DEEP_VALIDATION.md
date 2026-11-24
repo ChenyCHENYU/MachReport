@@ -44,6 +44,20 @@ MR_FUZZ_SEED=123456 MR_FUZZ_PATH='0:1' pnpm test:fuzz -t '属性名称'
 pnpm test:e2e e2e/product-visual-contract.spec.ts --workers=2 --retries=0
 ```
 
+## 实际包与最低 Vue 客户端
+
+`pnpm check:compat` 使用实际打包产物；在 Node 22+ 默认追加 happy-dom 客户端挂载，覆盖父页面读取控制器状态、直接传入刷新对象、`pending/stale/key` 更新和诊断摘要，以及设计器真实修改列宽、动作说明和撤销/重做。它会限制渲染次数并检查错误，避免响应反馈被 SSR 检查遗漏；严格声明消费另验证旧完整消息字典保持兼容。`pnpm check:compat --vue=3.2.47` 隔离安装最低 Vue peer；`--client=false` 显式跳过客户端并在回执中记录 `not-run`。
+
+CI 的 Node 22/24 × Vue 3.2.47/3.5 组合执行客户端检查，Node 18/20 继续严格声明、ESM/CJS、SSR及真实文件输出。工作流配置不代表这些组合已经在本次远程运行。happy-dom 证明挂载和响应语义，真实浏览器几何、滚动和辅助技术另走对应验收。
+
+大型文件专项可运行 `pnpm check:capacity`，详细场景、测量范围和取消边界见[输出容量验证](./OUTPUT_CAPACITY.md)。
+
 ## 文件与设备验收
 
 `pnpm check:acceptance` 生成并回读代表样例，包内附SHA-256清单、合成数据和人工结果表。真实Office、打印机、扫码枪与屏幕阅读器需要对应环境，结果未执行就保持 `not-run`，不会被自动门禁改为通过。
+
+## 单页调度与输出所有权
+
+`e2e/single-page-scheduling.spec.ts` 在真实浏览器使用定时取消：超大单页未构造完成即可退出，取消后没有后续读取，再次排版与同步结果一致。内部检查点不算页数，不出现在公开页迭代器、输出计划或预算统计中；同步路径不开启检查点。单测另覆盖列表、明细、静态组件、flow、总页锚点、来源和预算错误；时间片阈值不代表初始准备或单个复杂行的硬耗时上限。
+
+`pnpm check:consumer` 从实际tarball执行ESM/CJS与原生Node Worker的共享字体PDF导出。它用同一字体填充四角色，严格导出后回读真实PDF，检查仅有一份Type0字体资源且宿主字节未被转移或修改；隔离消费者不安装私有PDF依赖。不同字节视图、不同请求、字体预算及物理线程的精确范围传输另有独立回归。

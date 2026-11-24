@@ -67,11 +67,11 @@ jobs:
         with:
           name: npm-compat-artifact
           path: /tmp/mach-report-artifact
-      - name: Actual artifact ESM/CJS, exports, binaries and Vue SSR
+      - name: Actual artifact types, binaries, SSR and mounted Vue client
         shell: bash
         run: |
           archive=(/tmp/mach-report-artifact/*.tgz)
-          node scripts/check-compat.mjs --archive="${archive[0]}" --vue=${{ matrix.vue }}
+          node scripts/check-compat.mjs --archive="${archive[0]}" --vue=${{ matrix.vue }} --client=${{ matrix.node == 22 || matrix.node == 24 }}
 
   browser-compat:
     runs-on: ubuntu-latest

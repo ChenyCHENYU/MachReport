@@ -50,4 +50,47 @@ describe("有界可取消报表任务队列", () => {
     expect(() => queue.enqueue(() => 3)).toThrow(expect.objectContaining({ code: "closed" }));
     pending.resolve(1); expect(await a.result).toBe(1);
   });
+
+  it("自动ID跳过运行中的显式ID，保留空闲并发槽及显式重复保护", async () => {
+    const queue = createReportTaskQueue({ concurrency: 2, maxQueued: 2 });
+    const pending = deferred<number>();
+    const manual = queue.enqueue(() => pending.promise, { id: "report-1" });
+    try {
+      expect(() => queue.enqueue(() => 0, { id: "report-1" })).toThrow(expect.objectContaining({ code: "queue-full" }));
+      const automatic = queue.enqueue(() => 2);
+      expect(automatic.id).toBe("report-2");
+      expect(queue.active).toBe(2); expect(queue.pending).toBe(0);
+      expect(await automatic.result).toBe(2);
+      pending.resolve(1); expect(await manual.result).toBe(1);
+      await turn();
+      expect(queue.active).toBe(0);
+      expect(await queue.enqueue(() => 3, { id: "report-1" }).result).toBe(3);
+    } finally { pending.resolve(1); await manual.result; queue.close(); }
+  });
+
+  it("自动ID也跳过排队ID，取消后允许显式复用且任务不丢失", async () => {
+    const queue = createReportTaskQueue({ concurrency: 1, maxQueued: 3 });
+    const pending = deferred<number>();
+    const running = queue.enqueue(() => pending.promise, { id: "report-1" });
+    const manual = queue.enqueue(() => 2, { id: "report-2" });
+    const cancelled = manual.result.catch((error: unknown) => error);
+    let automatic: ReturnType<typeof queue.enqueue<number>> | undefined, reused: ReturnType<typeof queue.enqueue<number>> | undefined;
+    try {
+      automatic = queue.enqueue(() => 3);
+      expect(automatic.id).toBe("report-3");
+      expect(() => queue.enqueue(() => 0, { id: "report-2" })).toThrow(expect.objectContaining({ code: "queue-full" }));
+      manual.cancel();
+      expect(await cancelled).toMatchObject({ name: "AbortError" });
+      reused = queue.enqueue(() => 4, { id: "report-2" });
+      pending.resolve(1);
+      expect(await running.result).toBe(1);
+      expect(await automatic.result).toBe(3);
+      expect(await reused.result).toBe(4);
+      await turn(); expect(queue.active).toBe(0); expect(queue.pending).toBe(0);
+    } finally {
+      pending.resolve(1); await running.result;
+      await automatic?.result; await reused?.result;
+      queue.close();
+    }
+  });
 });

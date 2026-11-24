@@ -162,19 +162,23 @@ async function resolveComponent(state: AssetState, component: PlanComponent, con
   return imageData !== component.imageData || grid !== component.grid ? { ...component, imageData, grid } : component;
 }
 
-function inspectExistingMedia(plan: RenderPlan, inspect: ReturnType<typeof createImageMediaInspector>, signal?: AbortSignal): void {
-  const visited = new Set<PlanComponent>();
-  const inspectComponent = (component: PlanComponent): void => {
+function inspectExistingMedia(components: Iterable<PlanComponent>, inspect: ReturnType<typeof createImageMediaInspector>, signal?: AbortSignal): void {
+  for (const component of components) {
     assertOutputActive(signal);
-    if (visited.has(component)) return;
-    visited.add(component);
     if (component.imageData && /^data:image\/(png|jpe?g);base64,/i.test(component.imageData)) {
       try { inspect(component.imageData); }
       catch (error) { if (!(error instanceof ImageMediaError) || error.code === "image-budget-exceeded") throw error; }
     }
-    for (const row of component.grid?.cells ?? []) for (const cell of row) for (const child of cell?.children ?? []) inspectComponent(child);
-  };
-  for (const page of plan.pages) for (const component of page.components) inspectComponent(component);
+  }
+}
+function prepareAssetInspection(plan: RenderPlan, options: ResolvePlanAssetsOptions) {
+  const collection = { components: new Set<PlanComponent>(), invalidContainer: undefined as string | undefined };
+  assertBoundedRenderTree(plan, collection);
+  const budget = assetBudget(options);
+  const inspectImage = createImageMediaInspector(options);
+  if (collection.invalidContainer) throw new TypeError(`${collection.invalidContainer}: 组件树容器应为数组`);
+  inspectExistingMedia(collection.components, inspectImage, options.signal);
+  return { budget, inspectImage };
 }
 function assertAssetFidelity(state: AssetState): void {
   if (state.options.fidelity === "strict" && state.diagnostics.total) throw new OutputFidelityError(state.diagnostics.entries, state.options.diagnosticLimit === undefined ? undefined : state.diagnostics.snapshot());
@@ -188,10 +192,7 @@ function assetResult(plan: RenderPlan, diagnostics: AssetState["diagnostics"], l
 export async function resolvePlanAssets(plan: RenderPlan, options: ResolvePlanAssetsOptions = {}): Promise<{ plan: RenderPlan; diagnostics: OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }> {
   assertOutputActive(options.signal);
   const diagnostics = createDiagnosticCollector<OutputDiagnostic>(options.diagnosticLimit);
-  assertBoundedRenderTree(plan);
-  const budget = assetBudget(options);
-  const inspectImage = createImageMediaInspector(options);
-  inspectExistingMedia(plan, inspectImage, options.signal);
+  const { budget, inspectImage } = prepareAssetInspection(plan, options);
   if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
   const controller = new AbortController();
   const abort = () => controller.abort(options.signal?.reason);

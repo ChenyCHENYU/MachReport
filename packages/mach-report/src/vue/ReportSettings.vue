@@ -129,7 +129,7 @@ onUnmounted(() => {
           <slot v-if="interaction?.calculations" name="advanced" />
         </section>
       </div>
-      <footer><button type="button" :disabled="busy" @click="$emit('reset')">{{ messages.settingsReset }}</button><span>{{ messages.settingsLocal }}</span></footer>
+      <footer><button type="button" :disabled="busy" @click="$emit('reset')">{{ messages.settingsReset }}</button></footer>
     </section>
   </div>
 </template>

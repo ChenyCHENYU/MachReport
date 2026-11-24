@@ -43,6 +43,12 @@ test("template editor updates the real preview and persists a versioned draft", 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByText("草稿已保存 · 修订 1")).toBeVisible();
   await expect(page.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+  await page.getByRole("button", { name: "设计", exact: true }).click();
+  const heading = page.getByRole("button", { name: "组件 1 · 文本 · 电炉日报", exact: true });
+  await expect(heading).toBeVisible();
+  await heading.focus();
+  await expect(heading).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "预览", exact: true }).click();
   await page.screenshot({
     path: testInfo.outputPath("designer.png"),
     fullPage: true,

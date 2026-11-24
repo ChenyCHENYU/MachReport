@@ -84,5 +84,5 @@ function snapshotWorkerFontInputs(input: ReportWorkerRequest["input"]): ArrayBuf
   if (!input.pdf) return [];
   input.pdf = snapshotPdfFonts(input.pdf);
   const fonts = input.pdf?.customFontFaces ? Object.values(input.pdf.customFontFaces) : [input.pdf?.customFontBytes];
-  return fonts.filter((font): font is Uint8Array => font instanceof Uint8Array).map(font => font.buffer as ArrayBuffer);
+  return [...new Set(fonts.filter((font): font is Uint8Array => font instanceof Uint8Array).map(font => font.buffer as ArrayBuffer))];
 }

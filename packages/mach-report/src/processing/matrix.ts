@@ -2,7 +2,7 @@ import type { MatrixHierarchyOptions, MatrixTableResult } from "./matrix-model";
 import { validateMatrixHierarchy } from "./matrix-axis";
 import { createHierarchicalMatrix, estimateHierarchicalMatrix } from "./matrix-hierarchy";
 export type { MatrixAxisOptions, MatrixDimensionOrder, MatrixDimensionValue, MatrixHierarchyOptions, MatrixDimensionMember, MatrixColumnMember, MatrixTableMetadata, MatrixTableResult } from "./matrix-model";
-import { accumulatePivotRows } from "./pivot-accumulator";
+import { accumulatePivotRows, type PivotDimension } from "./pivot-accumulator";
 import {
   createAggregateAccumulator,
   type AggregateDefinition,
@@ -24,10 +24,10 @@ export interface MatrixTableOptions {
   /** Hierarchical aggregate work, checked before measure reads; default 10 million updates. */
   maxAggregateUpdates?: number;
 }
-function dimension(
+function dimensionValues(
   row: Record<string, unknown>,
   fields: readonly string[],
-): { key: string; label: string } {
+): unknown[] {
   const values = fields.map((field) =>
     Object.prototype.hasOwnProperty.call(row, field) ? row[field] : null,
   );
@@ -41,12 +41,21 @@ function dimension(
     )
   )
     throw new Error("矩阵维度必须是有限 JSON 标量");
-  return {
-    key: JSON.stringify(values.map((value) => [typeof value, value ?? null])),
-    label: values
-      .map((value) => (value == null ? "" : String(value)))
-      .join(" / "),
-  };
+  return values;
+}
+function dimensionKey(values: readonly unknown[]): string {
+  return JSON.stringify(values.map((value) => [typeof value, value ?? null]));
+}
+type DimensionIndex = Map<string, PivotDimension | undefined>;
+/** Keep only budgeted members, not rows. Labels are built when a member is first displayed. */
+function resolveDimension(row: Record<string, unknown>, fields: readonly string[], index: DimensionIndex): PivotDimension {
+  const values = dimensionValues(row, fields), key = dimensionKey(values);
+  const found = index.get(key);
+  if (found) return found;
+  if (!index.has(key)) throw new Error("矩阵维度在预算检查后发生变化");
+  const member = { key, label: values.map(value => value == null ? "" : String(value)).join(" / ") };
+  index.set(key, member);
+  return member;
 }
 function validateMatrixBounds(options: MatrixTableOptions): void {
   for (const key of [
@@ -118,15 +127,17 @@ export function estimateMatrixTable(
 ): MatrixTableShape {
   validateMatrixOptions(options);
   if (options.hierarchy) return estimateHierarchicalMatrix(input, options);
+  return flatMatrixIndex(input, options).shape;
+}
+function flatMatrixIndex(input: readonly Record<string, unknown>[], options: MatrixTableOptions): { rows: DimensionIndex; columns: DimensionIndex; shape: MatrixTableShape } {
   if (!Array.isArray(input) || input.length > (options.maxInputRows ?? 100_000))
     throw new Error("矩阵输入超出预算");
-  const rows = new Set<string>(),
-    columns = new Set<string>();
+  const rows: DimensionIndex = new Map(), columns: DimensionIndex = new Map();
   for (const row of input) {
     if (!row || typeof row !== "object" || Array.isArray(row))
       throw new Error("矩阵数据行应为对象");
-    rows.add(dimension(row, options.rowFields).key);
-    columns.add(dimension(row, options.columnFields).key);
+    rows.set(dimensionKey(dimensionValues(row, options.rowFields)), undefined);
+    columns.set(dimensionKey(dimensionValues(row, options.columnFields)), undefined);
     if (
       rows.size > (options.maxRows ?? 1000) ||
       columns.size > (options.maxColumns ?? 200)
@@ -141,16 +152,17 @@ export function estimateMatrixTable(
   const rowCount = rows.size + Number(!!options.totals && input.length > 0),
     columnCount =
       (columns.size + Number(!!options.totals)) * options.measures.length + 1;
-  return { rowCount, columnCount, cells: rowCount * columnCount };
+  return { rows, columns, shape: { rowCount, columnCount, cells: rowCount * columnCount } };
 }
 /** Multi-measure pivot shares dimensions and original rows; weighted totals never average averages. */
 export function createMatrixTable(input: readonly Record<string, unknown>[], options: MatrixTableOptions): MatrixTableResult {
-  if (options?.hierarchy) { validateMatrixOptions(options); return createHierarchicalMatrix(input, options); }
-  estimateMatrixTable(input, options);
+  validateMatrixOptions(options);
+  if (options.hierarchy) return createHierarchicalMatrix(input, options);
+  const dimensions = flatMatrixIndex(input, options);
   const pivot = accumulatePivotRows(input, {
-    row: row => dimension(row, options.rowFields), column: row => dimension(row, options.columnFields),
+    row: row => resolveDimension(row, options.rowFields, dimensions.rows), column: row => resolveDimension(row, options.columnFields, dimensions.columns),
     measures: options.measures.map(measure => ({ ...measure, field: measure.valueField ?? measure.field })),
-    totals: options.totals, check: () => {}, // Cardinality/budgets were checked before allocating accumulators.
+    totals: options.totals, check: () => {}, // Only preflight-budgeted member identities reach the shared accumulator.
   });
   const rows: Record<string, unknown>[] = [...pivot.groups.values()].map(group => ({ rowLabel: group.label }));
   const columns: MatrixTableResult["columns"] = [{ field: "rowLabel", header: options.rowHeader ?? options.rowFields.join(" / "), semanticRole: "dimension" }];

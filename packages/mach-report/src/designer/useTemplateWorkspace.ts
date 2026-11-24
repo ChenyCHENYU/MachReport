@@ -16,6 +16,7 @@ import type { TemplateDraftStorage } from "./draft-storage";
 import { useTemplateWorkspaceStorage } from "./useTemplateWorkspaceStorage";
 import { componentViewKey, documentViewKey, pageViewKey, provideDesignerCursor, provideDesignerViewport, resolveWorkspaceRule, resolveWorkspaceView, type DesignerWorkspaceView } from "./workspace-view";
 import type { DesignerTarget } from "./template-location";
+import type { TemplateHistoryAction } from "./history-actions";
 /** 画布、字段与工具定位统一在包内协调；宿主只提供模板和业务契约。 */
 export function useTemplateWorkspace(
   editor: ReturnType<typeof useTemplateEditor>,
@@ -188,14 +189,14 @@ export function useTemplateWorkspace(
       }
     });
   }
-  function changeList(next: ListComponent): void {
+  function changeList(next: ListComponent, action: TemplateHistoryAction = "historyRules"): void {
     const location = lists.value[selected.value];
     if (location)
       editor.transaction((document) => {
         document.template.pages[location.pageIndex]!.components[
           location.componentIndex
         ] = next;
-      });
+      }, action);
   }
   function moveColumn(delta: -1 | 1): void {
     const list = activeList.value;
@@ -205,7 +206,7 @@ export function useTemplateWorkspace(
       if (
         moveCanvasColumn(next, activeIndex.value, activeIndex.value + delta)
       ) {
-        changeList(next);
+        changeList(next, "historyColumnOrder");
         inspector.activate(activeIndex.value + delta);
       }
     } catch (cause) {
@@ -225,7 +226,7 @@ export function useTemplateWorkspace(
       else if (command.action === "merge")
         mergeCanvasHeader(list, command.row, command.first, command.last);
       else splitCanvasHeader(list, command.row, command.first);
-    });
+    }, "historyHeader");
   }
   function locateReview(location: {
     path?: string;

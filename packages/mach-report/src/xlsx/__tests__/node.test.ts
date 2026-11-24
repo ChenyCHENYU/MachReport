@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { Writable } from "node:stream";
+import { setImmediate as yieldToIo } from "node:timers/promises";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ExcelJS from "exceljs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { writeRowsToXlsx, type XlsxStreamColumn } from "../node";
 
 function collectedStream() {
@@ -119,4 +120,66 @@ describe("Node streaming XLSX data writer", () => {
     const source: Iterable<{ id: number }> = { [Symbol.iterator]: () => ({ next: () => ({ value: { id: 1 }, done: false }), return: () => { throw new Error("cleanup failed"); } }) };
     await expect(writeRowsToXlsx(source, { stream: output.stream, columns: [{ key: "id" }], maxRows: 1 })).rejects.toThrow("maxRows");
   });
+
+  it("pauses source consumption behind a genuinely blocked destination and resumes to a complete workbook", async () => {
+    let release: (() => void) | undefined, notifyWrite: () => void;
+    const firstWrite = new Promise<void>(resolve => { notifyWrite = resolve; });
+    const chunks: Buffer[] = [];
+    const destination = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+      chunks.push(Buffer.from(chunk));
+      if (!release) { release = callback; notifyWrite(); } else callback();
+    } });
+    let reads = 0;
+    function* source() { for (let id = 0; id < 500; id++) { reads++; yield { id }; } }
+    const controller = new AbortController();
+    const pending = writeRowsToXlsx(source(), { stream: destination, signal: controller.signal, columns: [{ key: "id" }], batchSize: 1 });
+    const settled = pending.then(() => undefined, () => undefined);
+    try {
+      await firstWrite; await yieldToIo();
+      expect(destination.writableNeedDrain).toBe(true);
+      const heldReads = reads; await yieldToIo();
+      expect(reads).toBe(heldReads); expect(reads).toBeLessThan(500);
+      release!();
+      expect((await pending).rowsWritten).toBe(500);
+      expect(destination.writableFinished).toBe(true);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(Uint8Array.from(Buffer.concat(chunks)).buffer);
+      expect(workbook.worksheets[0]!.rowCount).toBe(501);
+      expect(workbook.worksheets[0]!.getCell("A2").value).toBe(0);
+      expect(workbook.worksheets[0]!.getCell("A501").value).toBe(499);
+    } finally { controller.abort(); destination.destroy(); await settled; }
+  });
+
+  it("cancels while waiting for drain without reading later rows and detaches the stalled drain listener", async () => {
+    let notifyWrite: () => void;
+    const firstWrite = new Promise<void>(resolve => { notifyWrite = resolve; });
+    const destination = new Writable({ highWaterMark: 1, write(_chunk, _encoding, _callback) { notifyWrite(); } });
+    const existingDrainObserver = () => undefined;
+    destination.on("drain", existingDrainObserver);
+    const once = vi.spyOn(destination, "once");
+    const drainWaiters = () => once.mock.calls.filter(([event]) => event === "drain").map(([, listener]) => listener);
+    const controller = new AbortController();
+    let reads = 0, closed = false;
+    function* source() { try { for (let id = 0; id < 500; id++) { reads++; yield { id }; } } finally { closed = true; } }
+    const pending = writeRowsToXlsx(source(), { stream: destination, signal: controller.signal, columns: [{ key: "id" }], batchSize: 1 });
+    // Attach the rejection observer before sending cancellation; assertions stay awaited below.
+    const outcome = pending.then(() => undefined, error => error as Error);
+    try {
+      await firstWrite;
+      // Observe actual one-shot waits rather than assuming Node's pipe listener count.
+      for (let turn = 0; turn < 10 && !drainWaiters().length; turn++) await yieldToIo();
+      expect(destination.writableNeedDrain).toBe(true);
+      const waitingListeners = drainWaiters();
+      expect(waitingListeners.length).toBeGreaterThan(0);
+      expect(waitingListeners.every(listener => destination.listeners("drain").includes(listener))).toBe(true);
+      const heldReads = reads; controller.abort(new Error("cancel blocked drain"));
+      expect(await outcome).toMatchObject({ message: "cancel blocked drain" }); await yieldToIo();
+      expect(reads).toBe(heldReads); expect(reads).toBeLessThan(500);
+      expect(closed).toBe(true); expect(destination.destroyed).toBe(true);
+      const remainingListeners = destination.listeners("drain");
+      expect(waitingListeners.every(listener => !remainingListeners.includes(listener))).toBe(true);
+      expect(remainingListeners).toContain(existingDrainObserver);
+    } finally { controller.abort(); await outcome; destination.destroy(); once.mockRestore(); }
+  });
+
 });

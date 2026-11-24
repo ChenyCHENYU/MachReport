@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-2.26.1-2563eb" alt="Source version 2.26.1" />
+  <img src="https://img.shields.io/badge/source-2.26.2-2563eb" alt="Source version 2.26.2" />
   <a href="https://www.npmjs.com/package/@agile-team/mach-report"><img src="https://img.shields.io/npm/v/@agile-team/mach-report?label=npm&color=3178c6" alt="npm version" /></a>
   <a href="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml"><img src="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-authorization%20required-dc2626" alt="Authorization required" /></a>
@@ -49,14 +49,22 @@ MachReport 把模板、数据和输出分开：用 TypeScript DSL 或 JSON 定�
 | 标识工作台 | `ReportLabelStudio` 直接传 rows/schema；包内完成标签设计、真实码图、逐记录预览与原尺寸输出 |
 | 内容编辑 | 默认只读；双击 / 粘贴、整批候选校验、安全预填、原子保存、按行依赖增量计算、撤销 / 重做与差异审阅 |
 | Excel 导入 | 混合字体、PNG/JPEG Logo、合并样式与缓存公式值、多 Sheet 会话复用；结构化提示、准确计数与原始单元格定位 |
-| 模板配置 | 可视化画布、统一字段搜索、批量列宽 / 格式 / 样式、Excel 绑定向导、单次撤销、变更对比与 CAS 版本流程 |
+| 模板配置 | 可视化画布、统一字段搜索、批量列宽 / 格式 / 样式、Excel 绑定向导、带动作说明的撤销 / 重做、变更对比与 CAS 版本流程 |
 | 工业标签 | 模板 + 行数组直接接入、逐记录字段绑定、多版相邻与份数、真实 QR / 条码、可视化设计 |
 | 输出 | 浏览器打印、HTML、PDF、真正的 `.xlsx`、逐页 PNG、Word 兼容 HTML `.doc`；PDF 整组透明度、旋转与两端对齐 |
 | 工程接入 | 局部组件、全局插件、异步入口、分层配置、结构化错误与导出告警 |
-| 引擎复用 | 共用业务语义与计算、逐页排版、按页文档存储、OpenAPI / Java客户端、自动隔离编码、流式 Excel、可恢复持久任务 |
+| 引擎复用 | 共用业务语义与计算、逐页排版与异步单页分片、按页文档存储、OpenAPI / Java客户端、自动隔离编码、流式 Excel、可恢复持久任务 |
 | 分析扩展 | 只读选区计算、按业务键精确期间对比、交叉汇总、IF / 数值 / 文本 / 日期表达式与按需资源适配 |
 
 数据接口、鉴权与业务规则由宿主应用决定。包内统一校验、分页、编辑事务、设计器和版本流程；宿主提供请求与存储适配器。审批和业务数据库部署按项目现有治理执行。
+
+接入侧可直接声明刷新配置，通过 `useMachReport().state` 读取当前加载、输出和诊断摘要；包内按字段同步刷新策略，兼容 Vue 3.2。组件目录与设计画布共用可读名称；撤销与重做标明实际动作，工具草稿沿用同一历史，无需宿主维护额外状态。
+
+设计器按实际选区呈现排列操作，锁定组件会明确说明；图片默认提供缩略图、替换和移除，原始来源按需展开。预览与工作台按自身容器宽度调整布局，目录和操作菜单收敛到可用边界；宽工作区的内容搜索浮层不推动画布。以上均沿用现有入口，无需项目补写适配逻辑。
+
+多图设计时，PNG 属性尺寸检查只解码图片头部，仍检查完整来源语法和预算；输出继续执行完整媒体检查。工具草稿复用未变化的文档历史编码，滚动历史按实际增量链生成检查点，避免长会话中完整快照过密。具体测试范围与性能边界见[质量记录](./docs/QUALITY.md)。
+
+普通异步来源在超大单页及单个大型 flow 版块的测量、放置阶段均可让出线程并响应取消；同步排版保持原调用方式。计算、编辑校验、草稿快照与输出预检减少重复工作，共享字体按请求复用私有副本。安全捕获、复杂单行、完整文件编码与内存仍有明确边界，见[质量记录](./docs/QUALITY.md)和[输出容量](./docs/OUTPUT_CAPACITY.md)；当前状态及后续条件统一见[迭代清单](./docs/NEXT_ITERATION.md)。
 
 ### 设计、验收与执行共用一套模板
 
@@ -693,7 +701,8 @@ pnpm test:e2e
 | `pnpm test:fuzz` | 有种子的模板、参数、媒体、ZIP、XLSX与HTML属性测试 |
 | `pnpm test:a11y` | 真实浏览器axe与交互状态可访问性检查 |
 | `pnpm check:acceptance` | 生成并回读Office、字体、标签及设备验收包，人工状态保持未执行 |
-| `pnpm check:compat` | 实际包的严格 ESM/CJS 类型、运行、SSR 与输出兼容检查 |
+| `pnpm check:compat` | 实际包的严格 ESM/CJS 类型、运行、SSR 与输出；Node 22+ 默认追加客户端挂载 |
+| `pnpm check:capacity` | 隔离子进程测量并发布局输出、真实 ZIP 取消、字节预算及慢下游完整性 |
 | `pnpm check:server-example` | Java→Node 真实 HTTP、精度、错误、取消、下载与混合并发 |
 | `pnpm --filter @agile-team/example-minimal dev` | 启动本地报表示例 |
 
@@ -735,7 +744,7 @@ CI 使用同一套校验命令，并在构建后检查实际发布产物。协�
 
 ## 版本与授权
 
-当前源码版本为 `2.26.1`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
+当前源码版本为 `2.26.2`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
 
 Copyright © 2026 ChenyCHENYU (Agile Team). All rights reserved.
 

@@ -21,10 +21,16 @@ export function assertPreparedOutputBudget(input: ReportRuntimePreparedExportInp
 
 export function snapshotPdfFonts(pdf?: ReportPdfFontOptions): ReportPdfFontOptions | undefined {
   if (!pdf) return;
+  // Preserve shared face identity only inside this private capture; never cache host bytes across requests.
+  const copies = new WeakMap<Uint8Array | ArrayBuffer, Uint8Array>();
   const copy = (source: Uint8Array | ArrayBuffer): Uint8Array => {
     if (!(source instanceof Uint8Array) && !(source instanceof ArrayBuffer)) throw new ReportSourceError("validate", "字体应为 Uint8Array 或 ArrayBuffer");
     if (source.byteLength > 32_000_000) throw new ReportRuntimeError("budget", "单份字体超过 32 MB", "$.pdf");
-    return new Uint8Array(source instanceof Uint8Array ? source : new Uint8Array(source));
+    const retained = copies.get(source);
+    if (retained) return retained;
+    const bytes = new Uint8Array(source instanceof Uint8Array ? source : new Uint8Array(source));
+    copies.set(source, bytes);
+    return bytes;
   };
   if (pdf.customFontFaces) {
     const faces = pdf.customFontFaces;
@@ -36,12 +42,15 @@ export function snapshotPdfFonts(pdf?: ReportPdfFontOptions): ReportPdfFontOptio
 export function reportFontFingerprint(pdf?: ReportPdfFontOptions): string | undefined {
   const faces = pdf?.customFontFaces ?? (pdf?.customFontBytes ? { regular: pdf.customFontBytes } : undefined);
   if (!faces) return;
+  const hashes = new WeakMap<Uint8Array | ArrayBuffer, string>();
   const entries = (["regular", "bold", "italic", "boldItalic"] as const).map(name => {
     const source = faces[name];
     if (!source) return [name, null];
     const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
     if (bytes.byteLength > 32_000_000) throw new ReportRuntimeError("budget", "单份字体超过 32 MB", "$.pdf");
-    return [name, portableSha256Hex(bytes)];
+    let hash = hashes.get(source);
+    if (hash === undefined) { hash = portableSha256Hex(bytes); hashes.set(source, hash); }
+    return [name, hash];
   });
   return portableSha256Hex(new TextEncoder().encode(JSON.stringify(entries)));
 }

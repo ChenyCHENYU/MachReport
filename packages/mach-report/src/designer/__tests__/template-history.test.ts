@@ -3,6 +3,40 @@ import { describe, expect, it } from "vitest";
 import { useTemplateHistory } from "../useTemplateHistory";
 
 describe("bounded designer history", () => {
+  it("keeps action identity with merged text, amended tool cleanup, redo, branches and pruning", () => {
+    const history = useTemplateHistory("initial", { entries: 3, bytes: 10_000 });
+    history.record("A", undefined, "name", "historyName");
+    history.record("AB", undefined, "name", "historyName");
+    expect(history.undoAction.value).toBe("historyName");
+    history.amend("ABC");
+    expect(history.undoAction.value).toBe("historyName");
+    history.move(-1);
+    expect(history.undoAction.value).toBeUndefined(); expect(history.redoAction.value).toBe("historyName");
+    expect(history.move(1)).toBe("ABC");
+    history.record("width", undefined, undefined, "historyColumnWidth");
+    history.record("geometry", undefined, undefined, "historyGeometry");
+    expect(history.move(-1)).toBe("width"); expect(history.redoAction.value).toBe("historyGeometry");
+    expect(history.undoAction.value).toBe("historyColumnWidth");
+    history.record("new branch", undefined, undefined, "historyInsert");
+    expect(history.redoAction.value).toBeUndefined(); expect(history.undoAction.value).toBe("historyInsert");
+    history.move(-1); history.move(-1);
+    expect(history.canUndo.value).toBe(false); expect(history.undoAction.value).toBeUndefined();
+    history.reset("reset"); expect(history.redoAction.value).toBeUndefined();
+  });
+  it("does not merge distinct operations sharing a text group and charges action metadata to the byte budget", () => {
+    const plain = useTemplateHistory("initial");
+    plain.record("name");
+    const bounded = useTemplateHistory("initial", { entries: 100, bytes: plain.retainedBytes.value });
+    bounded.record("name", undefined, undefined, "historyName");
+    expect(bounded.canUndo.value).toBe(false);
+    expect(bounded.retainedBytes.value).toBeLessThanOrEqual(plain.retainedBytes.value);
+    const history = useTemplateHistory("initial");
+    history.record("name", undefined, "shared", "historyName");
+    const before = history.retainedBytes.value;
+    history.record("description", undefined, "shared", "historyDescription");
+    expect(history.move(-1)).toBe("name"); expect(history.undoAction.value).toBe("historyName");
+    expect(history.retainedBytes.value).toBeGreaterThan(before);
+  });
   it("restores the edited list, field and section while keeping older page-only frames compatible", () => {
     const history = useTemplateHistory("initial");
     history.record("edited", { pageIndex: 1, componentIndex: 2, listIndex: 3, fieldIndex: 4, section: "fields" });

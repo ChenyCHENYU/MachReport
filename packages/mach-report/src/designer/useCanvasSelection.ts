@@ -39,7 +39,7 @@ export function useCanvasSelection(draft: Ref<ReportTemplateDocument>, selection
         else box.topMm = vertical[axis as keyof typeof vertical];
         setCanvasGeometry(item, box);
       });
-    });
+    }, "historyArrange");
   }
   function distribute(axis: "horizontal" | "vertical"): void {
     if (movable.value.length < 3) return;
@@ -50,7 +50,7 @@ export function useCanvasSelection(draft: Ref<ReportTemplateDocument>, selection
       const gap = (last - first - items.reduce((sum, item) => sum + item.box[size], 0)) / (items.length - 1);
       let cursor = first;
       for (const item of items) { item.box[start] = cursor; setCanvasGeometry(item.component, item.box); cursor += item.box[size] + gap; }
-    });
+    }, "historyArrange");
   }
   function remap(page: number, from: number, to?: number): void {
     function map(item: CanvasSelection): CanvasSelection | undefined {

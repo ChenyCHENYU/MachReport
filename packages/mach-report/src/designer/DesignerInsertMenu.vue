@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import type { DatasetContract } from "@agile-team/mach-report";
+import { usePopoverBounds } from "../vue/composables/usePopoverBounds";
+import ReportIcon from "../vue/ReportIcon.vue";
 import type { CanvasInsertKind } from "./canvas-commands";
 import {
   DESIGNER_INSERT_MESSAGES,
@@ -25,6 +27,8 @@ const open = ref(false),
   query = ref("");
 const trigger = ref<HTMLButtonElement>(),
   search = ref<HTMLInputElement>();
+const root = ref<HTMLElement | null>(null);
+const popupStyle = usePopoverBounds(open, root, 340);
 const selectedFields = ref<string[]>([]);
 watch(() => [props.fields, props.usedFields], () => {
   selectedFields.value = selectedFields.value.filter(field => props.fields?.some(item => item.field === field) && !(props.columns && props.usedFields?.includes(field)));
@@ -115,7 +119,7 @@ function focusOut(event: FocusEvent): void {
 onBeforeUnmount(() => { if (focusFrame !== undefined) cancelAnimationFrame(focusFrame); });
 </script>
 <template>
-  <div class="mr-insert mr-designer-controls" @keydown.esc.prevent.stop="close" @focusout="focusOut" @pointerdown="focusControl" @click="focusControl">
+  <div ref="root" class="mr-insert mr-designer-controls" @keydown.esc.prevent.stop="close" @focusout="focusOut" @pointerdown="focusControl" @click="focusControl">
     <button
       ref="trigger"
       class="mr-insert-trigger"
@@ -129,7 +133,7 @@ onBeforeUnmount(() => { if (focusFrame !== undefined) cancelAnimationFrame(focus
     </button>
     <div
       v-if="open"
-      class="mr-insert-panel"
+      class="mr-insert-panel" :style="popupStyle"
       role="dialog"
       tabindex="-1"
       :aria-label="m.title"
@@ -137,7 +141,7 @@ onBeforeUnmount(() => { if (focusFrame !== undefined) cancelAnimationFrame(focus
       <header>
         <strong>{{
           choosingField ? (columns ? m.columnField : m.field) : m.title
-        }}</strong><button type="button" :aria-label="m.close" @click="close">×</button>
+        }}</strong><button type="button" :aria-label="m.close" @click="close"><ReportIcon name="close" :size="16" /></button>
       </header>
       <template v-if="choosingField">
 <button
@@ -207,6 +211,8 @@ onBeforeUnmount(() => { if (focusFrame !== undefined) cancelAnimationFrame(focus
 }
 .mr-insert-panel {
   position: absolute;
+  box-sizing: border-box;
+  overflow: auto;
   z-index: 60;
   top: calc(100% + 8px);
   right: 0;
@@ -226,9 +232,14 @@ onBeforeUnmount(() => { if (focusFrame !== undefined) cancelAnimationFrame(focus
   margin-bottom: 10px;
 }
 .mr-insert-panel header button {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  line-height: 1;
   border: 0;
   background: transparent;
-  font-size: 20px;
   color: var(--mrp-btn-fg, #64748b);
   cursor: pointer;
 }

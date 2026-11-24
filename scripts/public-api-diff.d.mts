@@ -1,4 +1,4 @@
-export interface PublicApiSnapshot { exports?: Record<string, Record<string, string>>; assets?: Record<string, string> }
+export interface PublicApiSnapshot { exports?: Record<string, Record<string, string>>; dependencySignatures?: Record<string, Record<string, string>>; assets?: Record<string, string> }
 export interface PublicApiDifference {
   addedExports: { entry: string; name: string }[];
   removedExports: { entry: string; name: string }[];

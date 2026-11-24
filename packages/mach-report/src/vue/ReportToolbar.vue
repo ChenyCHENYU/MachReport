@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /** Presentation controls stay thin: search, layout and output work remain in the preview composables. */
+import { onBeforeUnmount, onMounted, ref, type ComponentPublicInstance } from "vue";
 import type { MachReportMessages } from "./config";
 import type { ReportExportFormat } from "./tools";
 import { useSearchInput } from "./composables/useSearchInput";
@@ -42,6 +43,27 @@ const emit = defineEmits<{
   (e: "import-excel"): void;
   (e: "settings-toggle"): void;
 }>();
+const toolbarRoot = ref<HTMLElement | null>(null), compact = ref(false);
+function setToolbarRoot(element: Element | ComponentPublicInstance | null): void {
+  toolbarRoot.value = element instanceof HTMLElement ? element : null;
+}
+let releaseLayout = () => {};
+function updateLayout(): void {
+  const width = toolbarRoot.value?.getBoundingClientRect().width ?? 0;
+  if (width > 0) compact.value = width <= 720;
+}
+onMounted(() => {
+  updateLayout();
+  if (typeof ResizeObserver !== "undefined") {
+    const observer = new ResizeObserver(updateLayout);
+    if (toolbarRoot.value) observer.observe(toolbarRoot.value);
+    releaseLayout = () => observer.disconnect();
+  } else {
+    window.addEventListener("resize", updateLayout);
+    releaseLayout = () => window.removeEventListener("resize", updateLayout);
+  }
+});
+onBeforeUnmount(() => releaseLayout());
 const searchControls = useSearchInput({
   visible: () => props.search.visible,
   navigate: (direction) => { if (!props.search.searching && props.search.matchCount > 0) emit("search-nav", direction); },
@@ -56,7 +78,7 @@ function matchInfo(): string {
 function clearSearch(): void { emit("search-input", ""); searchControls.focus(); }
 </script>
 <template>
-  <div class="mrp-toolbar" role="toolbar" :aria-label="messages.title">
+  <div :ref="setToolbarRoot" class="mrp-toolbar" :class="{ 'mrp-toolbar-compact': compact }" role="toolbar" :aria-label="messages.title">
     <span class="mrp-title"><ReportIcon name="file" />{{ messages.title }}</span>
     <ReportPagination v-if="showPagination" :page-count="pageCount" :current-page="currentPage" :messages="messages" :busy="busy" @goto="emit('goto', $event)" />
     <span class="mrp-spacer" />
@@ -96,6 +118,8 @@ function clearSearch(): void { emit("search-input", ""); searchControls.focus();
 </template>
 <style scoped>
 .mrp-toolbar {
+  position: relative;
+  min-width: 0;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -165,6 +189,9 @@ function clearSearch(): void { emit("search-input", ""); searchControls.focus();
   gap: 3px;
 }
 .mrp-output-tools {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   padding-left: 8px;
   border-left: 1px solid var(--mrp-toolbar-border);
 }
@@ -220,8 +247,8 @@ function clearSearch(): void { emit("search-input", ""); searchControls.focus();
   color: inherit;
 }
 .mrp-search-input::placeholder {
-  color: inherit;
-  opacity: .5;
+  color: var(--mrp-btn-fg);
+  opacity: 1;
 }
 .mrp-search .mrp-nav {
   min-height: 27px;
@@ -240,40 +267,40 @@ function clearSearch(): void { emit("search-input", ""); searchControls.focus();
 }
 .mrp-search-hint {
   font-size: 11px;
-  opacity: .7;
+  color: var(--mrp-btn-fg);
   white-space: nowrap;
 }
 .mrp-search-no-results .mrp-search-count {
-  opacity: .6;
+  color: var(--mrp-btn-fg);
 }
-@media(max-width:720px) {
-  .mrp-toolbar {
-    gap: 6px;
-    padding: 9px 10px;
-  }
-  .mrp-title {
-    flex-basis: 100%;
-  }
-  .mrp-spacer {
-    display: none;
-  }
-  .mrp-output-tools {
-    border: 0;
-    padding-left: 0;
-  }
-  .mrp-search-panel {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .mrp-search {
-    box-sizing: border-box;
-    width: 100%;
-  }
-  .mrp-search-hint {
-    padding-left: 3px;
-  }
+.mrp-toolbar.mrp-toolbar-compact {
+  gap: 6px;
+  padding: 9px 10px;
 }
+.mrp-toolbar-compact .mrp-title { flex-basis:100%; }
+.mrp-toolbar-compact .mrp-spacer { display:none; }
+.mrp-toolbar-compact .mrp-output-tools { border:0; padding-left:0; }
+.mrp-toolbar-compact .mrp-search-panel { align-items:flex-start; flex-direction:column; gap:6px; }
+.mrp-toolbar-compact .mrp-search { box-sizing:border-box; width:100%; }
+.mrp-toolbar-compact .mrp-search-hint { padding-left:3px; }
+.mrp-toolbar:not(.mrp-toolbar-compact) .mrp-search-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 12px;
+  z-index: 24;
+  box-sizing: border-box;
+  width: min(520px,calc(100% - 24px));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 10px;
+  border: 1px solid var(--mrp-toolbar-border);
+  border-radius: 12px;
+  background: var(--mrp-toolbar-bg);
+  box-shadow: 0 12px 32px #122a4f20;
+}
+.mrp-toolbar:not(.mrp-toolbar-compact) .mrp-search { box-sizing:border-box; width:100%; box-shadow:none; }
+.mrp-toolbar:not(.mrp-toolbar-compact) .mrp-search-hint { padding-left:3px; }
 @media(prefers-reduced-motion:reduce) {
   .mrp-nav {
     transition: none;

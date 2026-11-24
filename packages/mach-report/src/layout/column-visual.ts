@@ -59,25 +59,89 @@ function resolver(visual: ColumnVisual, field: string, min: number, max: number)
     cell.style = style;
   } };
 }
-/** One domain scan per configured column, reused by all row/page rendering. */
+interface VisualDomain { min: number; max: number; reusable: boolean }
+function dataProperties(value: object): boolean {
+  try {
+    const prototype = Object.getPrototypeOf(value);
+    return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(value).every(key => "value" in Object.getOwnPropertyDescriptor(value, key)!);
+  } catch { return false; }
+}
+function dataField(row: Record<string, unknown>, field: string): boolean {
+  try { const descriptor = Object.getOwnPropertyDescriptor(row, field); return !!descriptor && "value" in descriptor; }
+  catch { return false; }
+}
+function domainKey(field: string, numeric: ColumnVisual["numeric"]): string {
+  return JSON.stringify([field, numeric === "decimal" ? "decimal" : "number"]);
+}
+/** Accessor configuration keeps the original sequential observations, without reuse. */
+function sharedDomains(columns: readonly ListColumn[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const column of columns) {
+    if (!dataProperties(column)) return new Set();
+    const visual = column.visual;
+    if (!visual) continue;
+    if (typeof visual !== "object" || !dataProperties(visual)) return new Set();
+    const key = domainKey(visual.field ?? column.field, visual.numeric);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return new Set([...counts].filter(([, count]) => count > 1).map(([key]) => key));
+}
+/** Keep the ordinary synchronous scan free of per-row cooperative/reuse branches. */
+function directDomain(rows: readonly Record<string, unknown>[], field: string, numeric: ColumnVisual["numeric"], signal?: AbortSignal): VisualDomain {
+  let min = Infinity, max = -Infinity, visited = 0;
+  for (const row of rows) {
+    if ((visited++ & 1023) === 0) checkVisualAbort(signal);
+    const value = numericValue(row[field], numeric);
+    if (value !== undefined) { min = Math.min(min, value); max = Math.max(max, value); }
+  }
+  return { min, max, reusable: false };
+}
+function* scanDomain(rows: readonly Record<string, unknown>[], field: string, numeric: ColumnVisual["numeric"], reusable: boolean, signal: AbortSignal | undefined, cooperative: boolean): Generator<undefined, VisualDomain> {
+  if (!cooperative && !reusable) return directDomain(rows, field, numeric, signal);
+  let min = Infinity, max = -Infinity, visited = 0;
+  for (const row of rows) {
+    if ((visited++ & 1023) === 0) checkVisualAbort(signal);
+    // Only shared candidates pay for descriptors; ordinary single domains keep the direct read.
+    if (reusable && !dataField(row, field)) reusable = false;
+    const value = numericValue(row[field], numeric);
+    if (value !== undefined) { min = Math.min(min, value); max = Math.max(max, value); }
+    if (cooperative && (visited & 255) === 0) { yield; checkVisualAbort(signal); }
+  }
+  return { min, max, reusable };
+}
+/** Domains are private to one preparation, shared only for equivalent ordinary data fields. */
 export function createColumnVisualResolvers(columns: readonly ListColumn[], rows: readonly Record<string, unknown>[], signal?: AbortSignal): Array<ColumnVisualResolver | undefined> {
-  return columns.map(column => {
+  const work = iterateColumnVisualResolvers(columns, rows, signal);
+  let next = work.next();
+  while (!next.done) next = work.next();
+  return next.value;
+}
+/** Internal checkpoints are enabled only by callers that own data across yields. */
+export function* iterateColumnVisualResolvers(columns: readonly ListColumn[], rows: readonly Record<string, unknown>[], signal?: AbortSignal, cooperative = false): Generator<undefined, Array<ColumnVisualResolver | undefined>> {
+  const result: Array<ColumnVisualResolver | undefined> = [];
+  let shared: Set<string> | undefined;
+  const domains = new Map<string, VisualDomain>();
+  for (const column of columns) {
     checkVisualAbort(signal);
-    const visual = column.visual; if (!visual) return undefined;
+    const visual = column.visual; if (!visual) { result.push(undefined); continue; }
     if (!validColumnVisual(visual)) throw new TypeError("Invalid column visual rule");
     const field = visual.field ?? column.field;
-    let minimum = Infinity, maximum = -Infinity;
-    let visited = 0;
-    if (visual.min === undefined || visual.max === undefined) for (const row of rows) {
-      if ((visited++ & 1023) === 0) checkVisualAbort(signal);
-      const value = numericValue(row[field], visual.numeric); if (value === undefined) continue;
-      minimum = Math.min(minimum, value); maximum = Math.max(maximum, value);
+    let domain: VisualDomain | undefined;
+    if (visual.min === undefined || visual.max === undefined) {
+      shared ??= sharedDomains(columns);
+      const key = domainKey(field, visual.numeric);
+      domain = domains.get(key);
+      if (!domain) {
+        domain = yield* scanDomain(rows, field, visual.numeric, shared.has(key), signal, cooperative);
+        if (domain.reusable) domains.set(key, domain);
+      }
     }
-    let min = visual.min ?? minimum, max = visual.max ?? maximum;
-    if (!Number.isFinite(min) || !Number.isFinite(max)) return undefined;
+    let min = visual.min ?? domain!.min, max = visual.max ?? domain!.max;
+    if (!Number.isFinite(min) || !Number.isFinite(max)) { result.push(undefined); continue; }
     if (min > max) { if (visual.min !== undefined) max = min; else min = max; }
-    return resolver(visual, field, min, max);
-  });
+    result.push(resolver(visual, field, min, max));
+  }
+  return result;
 }
 
 function checkVisualAbort(signal?: AbortSignal): void { if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError"); }

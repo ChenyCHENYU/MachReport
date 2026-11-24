@@ -52,19 +52,39 @@ function jpegSize(bytes: Uint8Array): [number, number] {
   }
   return invalid("JPEG has no supported dimension header.");
 }
-function decode(data: string, limits: typeof DEFAULTS): CheckedImageMedia {
+interface EncodedImage { encoded: string; byteLength: number; extension: "png" | "jpeg" }
+function imageSource(data: string, limits: typeof DEFAULTS): EncodedImage {
   if (data.length > Math.ceil(limits.maxImageBytes / 3) * 4 + 64) return budget("单张图片超过字节预算。");
   const match = /^data:image\/(png|jpe?g);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(data);
   if (!match || match[2]!.length % 4) return invalid("Image must contain valid PNG/JPEG base64 data.");
   const encoded = match[2]!, byteLength = encoded.length / 4 * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0);
   if (byteLength > limits.maxImageBytes) return budget("单张图片超过字节预算。");
   const extension = match[1]!.toLowerCase() === "png" ? "png" : "jpeg";
+  return { encoded, byteLength, extension };
+}
+function decodeBytes(encoded: string, byteLength: number): Uint8Array {
   const binary = atob(encoded), bytes = new Uint8Array(byteLength);
   for (let index = 0; index < byteLength; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+function dimensions(bytes: Uint8Array, extension: EncodedImage["extension"], limits: typeof DEFAULTS): [number, number] {
   const [width, height] = extension === "png" ? pngSize(bytes) : jpegSize(bytes);
   if (!width || !height) return invalid("Image dimensions must be positive.");
   if (width > limits.maxImageDimension || height > limits.maxImageDimension || width * height > limits.maxImagePixels) return budget("Image exceeds its decoded dimension or pixel budget.");
+  return [width, height];
+}
+function decode(data: string, limits: typeof DEFAULTS): CheckedImageMedia {
+  const { encoded, byteLength, extension } = imageSource(data, limits);
+  const bytes = decodeBytes(encoded, byteLength);
+  const [width, height] = dimensions(bytes, extension, limits);
   return { dataUrl: `data:image/${extension};base64,${encoded}`, bytes, extension, width, height };
+}
+/** Private thumbnail metadata path: validate all base64, without copying a complete PNG just to read IHDR. */
+export function inspectImageMediaMetadata(data: string): Omit<CheckedImageMedia, "bytes"> & { byteLength: number } {
+  const limits = optionsWithDefaults({}), { encoded, byteLength, extension } = imageSource(data, limits);
+  const bytes = extension === "png" ? decodeBytes(encoded.slice(0, 44), Math.min(byteLength, 33)) : decodeBytes(encoded, byteLength);
+  const [width, height] = dimensions(bytes, extension, limits);
+  return { dataUrl: `data:image/${extension};base64,${encoded}`, extension, width, height, byteLength };
 }
 /** Media are deduplicated after MIME normalization. Limits are checked before pixel decoding. */
 export function createImageMediaInspector(options: ImageMediaOptions = {}): (data: string) => CheckedImageMedia {

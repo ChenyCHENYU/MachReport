@@ -31,7 +31,8 @@
     "check:sbom": "node scripts/check-sbom.mjs",
     "test:fuzz": "vitest run packages/mach-report/src/__tests__/fuzz",
     "test:a11y": "playwright test e2e/accessibility.spec.ts --workers=1 --retries=0",
-    "check:acceptance": "node scripts/create-acceptance-pack.mjs"
+    "check:acceptance": "node scripts/create-acceptance-pack.mjs",
+    "check:capacity": "node scripts/check-output-capacity.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.0",

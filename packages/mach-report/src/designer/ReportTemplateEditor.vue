@@ -19,11 +19,13 @@ import TemplateTotalsEditor from "./TemplateTotalsEditor.vue";
 import { useDesignerInsert } from "./useDesignerInsert";
 import { useDesignerShortcuts } from "./useDesignerShortcuts";
 import { useDesignerViews } from "./useDesignerViews";
+import { describeTemplateComponents } from "./component-directory";
 import { resolveDesignerLocation } from "./template-location";
 import { focusDesignerControl } from "./designer-focus";
 import type { TemplateEditorPanel } from "./useTemplateEditor";
 import TemplateDesignCanvas from "./TemplateDesignCanvas.vue";
 import CanvasComponentInspector from "./CanvasComponentInspector.vue";
+import CanvasArrangeControls from "./CanvasArrangeControls.vue";
 import TemplatePageInspector from "./TemplatePageInspector.vue";
 import TemplateRepeatInspector from "./TemplateRepeatInspector.vue";
 import TemplateFieldImpactPanel from "./TemplateFieldImpactPanel.vue";
@@ -92,7 +94,7 @@ const {
   messages: m,
 } = editor;
 function acceptParams(definitions: ReportParamDef[]): boolean {
-  return editor.transaction(document => { document.template.params = definitions; });
+  return editor.transaction(document => { document.template.params = definitions; }, "historyParams");
 }
 const inspector = useTemplateInspector(selected, activeList);
 const { section, activeIndex, activeColumn } = inspector;
@@ -130,6 +132,7 @@ const headerStatus = computed(() => {
   return props.recoveryMessages?.[key] ?? TEMPLATE_RECOVERY_MESSAGES[key];
 });
 const editorRoot = ref<HTMLElement>();
+function acceptsInputCommit(): boolean { return !error.value && validation.value.ok && !editor.fieldChange.value; }
 watch(diagnosticTarget, async target => {
   if (!target || target.tool) return;
   await nextTick();
@@ -173,19 +176,13 @@ function setMode(next: "design" | "preview"): void {
 watch(mode, next => { if (next === "preview") editor.flushPreview(); });
 const canvasFlow = computed(() => !!draft.value.template.pages[canvasPage.value]?.flow);
 const repeatSchema = computed(() => props.dataSchemas?.[draft.value.template.repeat?.dataset ?? ""]);
-const componentDirectory = computed(() => {
-  const names = { text: m.value.insertText, list: m.value.insertList, image: m.value.insertImage, rect: m.value.insertRect, qrcode: m.value.insertQrcode, barcode: m.value.insertBarcode, chart: m.value.chartComponent, line: m.value.lineComponent, ellipse: m.value.ellipseComponent };
-  const fields = new Map(repeatSchema.value?.fields.map(field => [field.field, field.label || field.field]));
-  return draft.value.template.pages[canvasPage.value]?.components.map((component, index) => {
-    const type = names[component.kind];
-    const content = component.kind === "list" ? component.title || component.dataset : component.binding ? fields.get(component.binding.field) || component.binding.field : component.text;
-    const title = content?.replace(/\s+/g, " ").trim().slice(0, 60);
-    return { index, name: title && title !== type ? `${type} · ${title}` : type };
-  }) ?? [];
-});
+const componentDirectory = computed(() => describeTemplateComponents(
+  draft.value.template.pages[canvasPage.value]?.components ?? [], m.value, repeatSchema.value,
+));
 function pageCommand(command: PageCommand): void {
   let next = canvasPage.value;
-  if (editor.transaction(document => { next = applyPageCommand(document, canvasPage.value, command); })) {
+  const action = { add: "historyPageAdd", remove: "historyPageRemove", duplicate: "historyPageDuplicate", patch: "historyPage" } as const;
+  if (editor.transaction(document => { next = applyPageCommand(document, canvasPage.value, command); }, action[command.type])) {
     if (command.type !== "patch") { canvas.clearLocks(); canvas.selection.value = undefined; canvas.selections.value = []; }
     canvasPage.value = next;
   }
@@ -275,7 +272,7 @@ async function acceptExcel(result: ExcelBindingWizardApply): Promise<boolean> {
   };
   if (draft.value.revision === undefined) delete candidate.revision;
   else candidate.revision = draft.value.revision;
-  if (!await editor.replaceDocument(candidate)) return false;
+  if (!await editor.replaceDocument(candidate, "historyExcel")) return false;
   const document = parseReportTemplate(editor.draft.value);
   emit("excel-bound", { ...result, document, session: { ...result.session, identity: { id: document.id, name: document.name } } });
   return true;
@@ -289,8 +286,10 @@ function checked(event: Event): boolean {
 function batch(patch: ColumnBatchPatch): boolean {
   const location = lists.value[selected.value];
   if (!location) return false;
-  return editor.transaction(document => applyColumnBatch(document, location.pageIndex, location.componentIndex, selectedColumns.value, patch, m.value.invalid));
+  return editor.transaction(document => applyColumnBatch(document, location.pageIndex, location.componentIndex, selectedColumns.value, patch, m.value.invalid), "historyColumnBatch");
 }
+const undoTitle = computed(() => editor.undoAction.value ? m.value.undoAction.replace("{action}", editor.undoAction.value) : m.value.undo);
+const redoTitle = computed(() => editor.redoAction.value ? m.value.redoAction.replace("{action}", editor.redoAction.value) : m.value.redo);
 </script>
 
 <template>
@@ -347,25 +346,27 @@ function batch(patch: ColumnBatchPatch): boolean {
             type="button"
             class="mr-designer-icon-button"
             :aria-label="m.undo"
-            :title="m.undo"
+            :title="undoTitle"
+            :aria-description="undoTitle"
             :disabled="readonly || blocked || !canUndo"
             @click="canvas.clearLocks(); editor.undo()"
           >
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M4 10h10a6 6 0 0 1 0 12M4 10l5-5M4 10l5 5" />
-            </svg>{{ m.undo }}
+            </svg>{{ m.undo }}<span class="mr-designer-history-detail" aria-hidden="true">{{ editor.undoAction.value || '—' }}</span>
           </button>
           <button
             type="button"
             class="mr-designer-icon-button"
             :aria-label="m.redo"
-            :title="m.redo"
+            :title="redoTitle"
+            :aria-description="redoTitle"
             :disabled="readonly || blocked || !canRedo"
             @click="canvas.clearLocks(); editor.redo()"
           >
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M20 10H10a6 6 0 0 0 0 12m10-12-5-5m5 5-5 5" />
-            </svg>{{ m.redo }}
+            </svg>{{ m.redo }}<span class="mr-designer-history-detail" aria-hidden="true">{{ editor.redoAction.value || '—' }}</span>
           </button>
         </div>
         <button
@@ -457,7 +458,7 @@ function batch(patch: ColumnBatchPatch): boolean {
         </div>
         <div class="mr-designer-tool-content">
           <TemplateOutlinePanel :messages="productMessages" v-if="visitedTools.has('outline')" v-show="tool === 'outline'" :document="draft" :selection="canvasSelection" @locate="locateReview" />
-          <TemplateReusePanel :messages="productMessages" v-if="visitedTools.has('reuse')" v-show="tool === 'reuse'" :document="draft" :page-index="canvasPage" :selection="canvasSelection" :fragments="fragments" :styles="documentStyles" :disabled="editDisabled" :accept="editor.transaction" @select="chooseCanvas" />
+          <TemplateReusePanel :messages="productMessages" v-if="visitedTools.has('reuse')" v-show="tool === 'reuse'" :document="draft" :page-index="canvasPage" :selection="canvasSelection" :fragments="fragments" :styles="documentStyles" :disabled="editDisabled" :accept="change => editor.transaction(change, 'historyReuse')" @select="chooseCanvas" />
           <ParamEditor
             v-if="visitedTools.has('params')"
             v-show="tool === 'params'"
@@ -586,7 +587,7 @@ function batch(patch: ColumnBatchPatch): boolean {
                   </button>
                 </div>
               </div>
-              <TemplateTotalsEditor data-mr-control="list-totals" :list="activeList" :schema="dataSchema" :readonly="editDisabled || fieldFlow" @change="changeList" />
+              <TemplateTotalsEditor data-mr-control="list-totals" :list="activeList" :schema="dataSchema" :readonly="editDisabled || fieldFlow" @change="changeList($event, 'historyTotals')" />
               <fieldset
                 v-if="activeColumn"
                 class="mr-designer-properties"
@@ -917,7 +918,7 @@ function batch(patch: ColumnBatchPatch): boolean {
                   {{ item.index + 1 }} · {{ item.name }}
                 </option>
               </select></label>
-            <div v-if="canvas.selections.value.length" class="mr-designer-arrange"><strong>{{ canvas.selections.value.length }} {{ m.component }}</strong><button type="button" :disabled="editDisabled" @click="canvas.toggleLock">{{ canvas.allLocked.value ? m.unlockSelection : m.lockSelection }}</button><select :aria-label="m.alignSelection" :disabled="editDisabled || canvasFlow || canvas.selections.value.length < 2" @change="canvas.align(value($event) as Parameters<typeof canvas.align>[0]); ($event.target as HTMLSelectElement).value = ''"><option value="">{{ m.alignSelection }}</option><option value="left">{{ m.leftEdges }}</option><option value="center">{{ m.centers }}</option><option value="right">{{ m.rightEdges }}</option><option value="top">{{ m.topEdges }}</option><option value="middle">{{ m.middles }}</option><option value="bottom">{{ m.bottomEdges }}</option></select><button type="button" :disabled="editDisabled || canvasFlow || canvas.selections.value.length < 3" @click="canvas.distribute('horizontal')">{{ m.horizontalSpacing }}</button><button type="button" :disabled="editDisabled || canvasFlow || canvas.selections.value.length < 3" @click="canvas.distribute('vertical')">{{ m.verticalSpacing }}</button><small v-if="canvas.allLocked.value">{{ m.sessionLock }}</small></div>
+            <CanvasArrangeControls v-if="canvas.selections.value.length" :selected-count="canvas.selections.value.length" :movable-count="canvas.movable.value.length" :all-locked="canvas.allLocked.value" :disabled="editDisabled" :flow="canvasFlow" :messages="m" @lock="canvas.toggleLock" @align="canvas.align" @distribute="canvas.distribute" />
             <template v-if="canvasActive">
               <div class="mr-designer-layer-tools">
                 <button
@@ -943,6 +944,7 @@ function batch(patch: ColumnBatchPatch): boolean {
                 </button>
               </div>
               <CanvasComponentInspector
+                :key="`${draft.id}:${canvasSelection?.pageIndex}:${canvasSelection?.componentIndex}`"
                 :component="canvasActive"
                 :geometry-disabled="canvasFlow"
                 :disabled="editDisabled || canvas.locked(canvasSelection)"
@@ -982,7 +984,7 @@ function batch(patch: ColumnBatchPatch): boolean {
               />
             </label>
             <TemplatePageInspector :document="draft" :page-index="canvasPage" :disabled="editDisabled" :messages="m" @select="canvasPage = $event" @command="pageCommand" @locate="chooseCanvas({ pageIndex: canvasPage, componentIndex: $event }); setMode('design')" />
-            <TemplateRepeatInspector :document="draft" :datasets="Object.keys(datasets ?? {})" :schemas="dataSchemas" :disabled="editDisabled" :messages="m" @change="editor.transaction(document => { if ($event) document.template.repeat = $event; else delete document.template.repeat; })" />
+            <TemplateRepeatInspector :document="draft" :datasets="Object.keys(datasets ?? {})" :schemas="dataSchemas" :disabled="editDisabled" :messages="m" @change="editor.transaction(document => { if ($event) document.template.repeat = $event; else delete document.template.repeat; }, 'historyRepeat')" />
             <details class="mr-designer-technical">
               <summary>{{ m.technicalDetails }}</summary>
               <dl class="mr-designer-identity">
@@ -1047,8 +1049,10 @@ function batch(patch: ColumnBatchPatch): boolean {
           :page-index="canvasPage"
           :active="mode === 'design' && (section !== 'tools' || toolPreview)"
           :datasets="datasets"
+          :schema="repeatSchema"
           :disabled="editDisabled || canvasFlow || editor.isToolPending('rules')"
           :messages="m"
+          :before-select="acceptsInputCommit"
           @select="chooseCanvas"
           @geometry="canvas.geometry"
           @move="canvas.move"

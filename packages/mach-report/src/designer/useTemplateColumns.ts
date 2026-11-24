@@ -7,6 +7,17 @@ import {
 } from "@agile-team/mach-report";
 import { inspectTemplateFieldUsage, type TemplateFieldUsage } from "../source/template-outline";
 import { setColumnHeaderAlignment, synchronizeColumnWidths } from "./column-appearance";
+import type { TemplateHistoryAction } from "./history-actions";
+function columnAction(key: string): TemplateHistoryAction {
+  switch (key) {
+    case "header": return "historyColumnHeader";
+    case "field": return "historyColumnField";
+    case "widthMm": return "historyColumnWidth";
+    case "align": case "headerAlign": return "historyColumnAlignment";
+    case "hidden": return "historyColumnVisibility";
+    default: return "historyColumn";
+  }
+}
 function assignColumnValue(column: ListComponent["columns"][number], key: string, value: string | boolean | ColumnVisual | undefined): void {
   if (key === "visual" && value === undefined) delete column.visual;
   else Object.assign(column, { [key]: key === "widthMm" ? Number(value) : value });
@@ -16,7 +27,7 @@ export function useTemplateColumns(
   draft: Ref<ReportTemplateDocument>,
   valid: () => boolean,
   canEdit: () => boolean,
-  changed: (group?: string) => void,
+  changed: (group?: string, action?: TemplateHistoryAction) => void,
 ) {
   const selected = ref(0);
   const query = ref("");
@@ -127,7 +138,7 @@ export function useTemplateColumns(
         value as "left" | "center" | "right" | "justify",
       );
     if (key === "widthMm") updateWidths();
-    changed(key === "header" ? `column:${location?.pageIndex}:${location?.componentIndex}:${index}:header` : undefined);
+    changed(key === "header" ? `column:${location?.pageIndex}:${location?.componentIndex}:${index}:header` : undefined, columnAction(key));
   }
   function requestFieldChange(index: number, key: string, value: unknown): boolean {
     if (key !== "field") return false;
@@ -145,7 +156,7 @@ export function useTemplateColumns(
     const column = lists.value[pending.listIndex]?.component.columns[pending.index];
     fieldChange.value = undefined;
     if (!column || column.field !== pending.before) return;
-    column.field = pending.after; changed();
+    column.field = pending.after; changed(undefined, "historyColumnField");
   }
   function updateWidths(): void {
     const target = lists.value[selected.value];
@@ -190,7 +201,7 @@ export function useTemplateColumns(
           align as "left" | "center" | "right" | "justify",
         );
     }
-    changed();
+    changed(undefined, "historyColumnAlignment");
   }
   return {
     selected,

@@ -10,7 +10,10 @@ import type { GridCell, PlanComponent } from "../schema/render-plan";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { canvasContentSample, canvasRulerMarks } from "./canvas-samples";
 import { pageName } from "./page-commands";
+import { describeTemplateComponents } from "./component-directory";
+import { createDesignerInputCommit } from "./designer-input-commit";
 import {
+  type DatasetContract,
   type DatasetRows,
   type ListComponent,
   type ReportTemplateDocument,
@@ -33,12 +36,15 @@ const props = withDefaults(defineProps<{
   activeColumnIndex?: number;
   pageIndex: number;
   datasets?: DatasetRows;
+  schema?: DatasetContract;
   disabled?: boolean;
   /** A visited hidden viewport keeps its position without rendering inactive samples. */
   active?: boolean;
   geometryDisabled?: boolean;
   messages?: Partial<TemplateEditorMessages>;
-}>(), { active: true, selection: undefined, selections: undefined, locked: undefined, activeColumnIndex: undefined, datasets: undefined, messages: undefined });
+  /** Private editor boundary: a failed native input commit keeps its current target. */
+  beforeSelect?: () => boolean;
+}>(), { active: true, selection: undefined, selections: undefined, locked: undefined, activeColumnIndex: undefined, datasets: undefined, schema: undefined, messages: undefined, beforeSelect: undefined });
 const emit = defineEmits<{
   (event: "select", value: CanvasSelection): void;
   (event: "geometry", value: CanvasGeometry): void;
@@ -53,8 +59,12 @@ const { viewport, zoom, scale, page, wide, fraction, fit, setZoom, sync, navigat
 const geometryDisabled = computed(() => props.disabled === true || props.geometryDisabled === true || !!page.value.flow);
 const samples = computed(() => page.value.components.map(component => component.kind === "list" ? designListSamples(component, props.datasets?.[component.dataset] ?? [], page.value.flow || component.cardinality === "record" ? 1 : 3) : []));
 const contentSamples = computed(() => page.value.components.map(component => canvasContentSample(component, props.document, props.datasets)));
+const componentDirectory = computed(() => describeTemplateComponents(page.value.components, m.value, props.schema));
 const gridLayouts = createCanvasGridLayouts();
 const rulers = ref(true);
+const canvasRoot = ref<HTMLElement>();
+const inputCommit = createDesignerInputCommit();
+watch([() => props.document.id, () => props.document.revision, () => props.pageIndex, () => props.selection?.pageIndex, () => props.selection?.componentIndex], inputCommit.reset, { flush: "sync" });
 const horizontalMarks = computed(() => canvasRulerMarks(page.value.widthMm, scale.value));
 const verticalMarks = computed(() => canvasRulerMarks(page.value.heightMm, scale.value));
 function sampleStyle(cell: ReturnType<typeof resolveListSampleCell>, width: number, hidden?: boolean) {
@@ -71,9 +81,23 @@ function gridCellStyle(component: Pick<PlanComponent, "style">, cell: GridCell) 
   };
 }
 function isLocked(index: number): boolean { return props.locked?.({ pageIndex: props.pageIndex, componentIndex: index }) === true; }
+function commitInput(event?: Event): boolean {
+  if (inputCommit.commit(canvasRoot.value, props.beforeSelect)) return true;
+  event?.preventDefault(); event?.stopPropagation(); return false;
+}
+function selectComponent(value: CanvasSelection, event?: Event): boolean {
+  if (!commitInput(event)) return false;
+  emit("select", value); return true;
+}
 function selectPointer(event: PointerEvent, index: number): void {
-  emit("select", { pageIndex: props.pageIndex, componentIndex: index, additive: event.ctrlKey || event.metaKey || event.shiftKey, preserve: !event.ctrlKey && !event.metaKey && !event.shiftKey && selected(index) });
+  if (!selectComponent({ pageIndex: props.pageIndex, componentIndex: index, additive: event.ctrlKey || event.metaKey || event.shiftKey, preserve: !event.ctrlKey && !event.metaKey && !event.shiftKey && selected(index) }, event)) return;
   if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !isLocked(index)) pointer.start(event, page.value.components[index]!);
+}
+function selectColumn(event: PointerEvent, componentIndex: number, columnIndex: number): void {
+  if (selectComponent({ pageIndex: props.pageIndex, componentIndex }, event)) emit("column", columnIndex);
+}
+function resize(event: PointerEvent, componentIndex: number): void {
+  if (commitInput(event)) pointer.start(event, page.value.components[componentIndex]!, true);
 }
 const pointer = useCanvasPointer({
   scale,
@@ -140,7 +164,7 @@ function resizeColumn(
   list: ListComponent,
   index: number,
 ): void {
-  if (geometryDisabled.value || event.button !== 0) return;
+  if (geometryDisabled.value || event.button !== 0 || !commitInput(event)) return;
   event.preventDefault();
   event.stopPropagation();
   cancelColumn?.();
@@ -182,7 +206,7 @@ function resizeColumn(
 }
 </script>
 <template>
-  <div class="mr-canvas">
+  <div ref="canvasRoot" class="mr-canvas">
     <div class="mr-canvas-heading">
       <div class="mr-canvas-sheet-info">
         <strong :title="pageName(page, pageIndex, m.page)">{{ pageName(page, pageIndex, m.page) }}</strong>
@@ -224,12 +248,13 @@ function resizeColumn(
           :data-canvas-component="index"
           :style="style(index)"
           role="button"
-          :aria-label="`${m.component} ${index + 1} ${component.kind}`"
+          :aria-label="`${m.component} ${index + 1} · ${componentDirectory[index]?.name}`"
+          :aria-description="isLocked(index) ? m.sessionLock : undefined"
           :aria-pressed="selected(index)"
           :tabindex="selected(index) ? 0 : -1"
-          @focus="emit('select', { pageIndex, componentIndex: index, preserve: selected(index) })"
+          @focus="selectComponent({ pageIndex, componentIndex: index, preserve: selected(index) }, $event)"
           @pointerdown="selectPointer($event, index)"
-          @click="($event.detail === 0 && !selected(index)) && emit('select', { pageIndex, componentIndex: index })"
+          @click="($event.detail === 0 && !selected(index)) && selectComponent({ pageIndex, componentIndex: index }, $event)"
           @keydown="keyboard($event, index)"
         >
           <template v-if="component.kind === 'list'">
@@ -260,10 +285,7 @@ function resizeColumn(
                   v-for="(column, columnIndex) in component.columns"
                   :key="columnIndex"
                   :style="sampleStyle({ text: column.header, style: resolveListHeaderStyle(component, column) }, column.widthMm, column.hidden)"
-                  @pointerdown.stop="
-                    emit('select', { pageIndex, componentIndex: index });
-                    emit('column', columnIndex);
-                  "
+                  @pointerdown.stop="selectColumn($event, index, columnIndex)"
                 >
                   {{ column.header }}
                 </div>
@@ -353,7 +375,7 @@ function resizeColumn(
             class="mr-canvas-resize"
             :aria-label="m.resizeComponent"
             role="separator"
-            @pointerdown="pointer.start($event, component, true)"
+            @pointerdown="resize($event, index)"
           />
         </div>
       </div>

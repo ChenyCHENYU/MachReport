@@ -2,6 +2,7 @@ import { computed, ref, watch, type Ref } from "vue";
 import { useCanvasSelection } from "./useCanvasSelection";
 import { placeCanvasComponent } from "./canvas-placement";
 import { canvasSelectionDelta, copyCanvasComponent, translateCanvasSelection } from "./canvas-selection-commands";
+import type { TemplateHistoryAction } from "./history-actions";
 import {
   parseReportTemplate,
   type ReportTemplateDocument,
@@ -20,6 +21,7 @@ import {
 
 export type TemplateTransaction = (
   change: (document: ReportTemplateDocument) => void,
+  action?: TemplateHistoryAction,
 ) => boolean;
 /** 画布选择与草稿命令隔离；热拖动只改变画布本地样式，提交才验证和记入历史。 */
 export function useTemplateCanvas(
@@ -35,7 +37,7 @@ export function useTemplateCanvas(
   const selection = ref<CanvasSelection>();
   const pageIndex = ref(0);
   const geometryDisabled = computed(() => !!draft.value.template.pages[selection.value?.pageIndex ?? pageIndex.value]?.flow);
-  const multi = useCanvasSelection(draft, selection, change => geometryDisabled.value ? false : transaction(change));
+  const multi = useCanvasSelection(draft, selection, (change, action) => geometryDisabled.value ? false : transaction(change, action));
   const active = computed(() =>
     selectedComponent(draft.value, selection.value),
   );
@@ -57,13 +59,14 @@ export function useTemplateCanvas(
       component: TemplateComponent,
       document: ReportTemplateDocument,
     ) => void,
+    action: TemplateHistoryAction = "historyComponent",
   ): boolean {
     const selected = selection.value;
     if (!selected || multi.locked(selected)) return false;
     return transaction((document) => {
       const component = selectedComponent(document, selected);
       if (component) change(component, document);
-    });
+    }, action);
   }
   function geometry(next: CanvasGeometry): void {
     if (geometryDisabled.value) return;
@@ -79,14 +82,14 @@ export function useTemplateCanvas(
         component,
         constrainGeometry(next, page, component.kind === "list"),
       );
-    });
+    }, "historyGeometry");
   }
   function move(x: number, y: number): void {
     if (geometryDisabled.value || !multi.movable.value.length) return;
     const selections = multi.movable.value.slice();
     const delta = canvasSelectionDelta(draft.value, selections, x, y);
     if (!delta.x && !delta.y) return;
-    transaction(document => translateCanvasSelection(document, selections, delta.x, delta.y));
+    transaction(document => translateCanvasSelection(document, selections, delta.x, delta.y), "historyGeometry");
   }
   const insertedOnNewPage = ref(false);
   function insert(kind: CanvasInsertKind): void {
@@ -101,7 +104,7 @@ export function useTemplateCanvas(
       const placement = placeCanvasComponent(document, next, owned);
       next = placement.pageIndex; newPage = placement.newPage;
       index = document.template.pages[next]!.components.length - 1;
-    });
+    }, "historyInsert");
     if (inserted) { insertedOnNewPage.value = newPage; select({ pageIndex: next, componentIndex: index }); }
     return inserted;
   }
@@ -118,7 +121,7 @@ export function useTemplateCanvas(
         setCanvasGeometry(owned, constrainGeometry(componentGeometry(owned), document.template.pages[page]!, owned.kind === "list"));
         if (owned.kind === "qrcode") owned.widthMm = owned.heightMm = Math.min(owned.widthMm, owned.heightMm);
         components[index] = owned;
-      });
+      }, "historyInsert");
     if (inserted) select({ pageIndex: page, componentIndex: index });
     return inserted;
   }
@@ -126,7 +129,7 @@ export function useTemplateCanvas(
     if (geometryDisabled.value) return;
     const selected = multi.movable.value.slice().sort((a, b) => b.componentIndex - a.componentIndex);
     if (!selected.length) return;
-    if (!transaction(document => { for (const item of selected) document.template.pages[item.pageIndex]!.components.splice(item.componentIndex, 1); })) return;
+    if (!transaction(document => { for (const item of selected) document.template.pages[item.pageIndex]!.components.splice(item.componentIndex, 1); }, "historyRemove")) return;
     for (const item of selected) multi.remap(item.pageIndex, item.componentIndex);
     selection.value = multi.selections.value.at(-1);
   }
@@ -144,7 +147,7 @@ export function useTemplateCanvas(
         page.components.push(component);
         copies.push({ pageIndex: item.pageIndex, componentIndex: page.components.length - 1 });
       }
-    })) return;
+    }, "historyDuplicate")) return;
     multi.selections.value = copies; selection.value = copies.at(-1);
   }
   function reorder(delta: -1 | 1): void {
@@ -158,7 +161,7 @@ export function useTemplateCanvas(
       transaction((document) => {
         const list = document.template.pages[selected.pageIndex]!.components;
         list.splice(next, 0, list.splice(selected.componentIndex, 1)[0]!);
-      })
+      }, "historyLayer")
     ) {
       multi.remap(selected.pageIndex, selected.componentIndex, next);
       select({ pageIndex: selected.pageIndex, componentIndex: next });

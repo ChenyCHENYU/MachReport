@@ -4,6 +4,7 @@ import type { MachReportMessages } from "./config";
 import type { ReportExportFormat } from "./tools";
 import ReportIcon from "./ReportIcon.vue";
 import { usePopover } from "./composables/usePopover";
+import { usePopoverBounds } from "./composables/usePopoverBounds";
 
 const props = defineProps<{
   messages: MachReportMessages;
@@ -14,6 +15,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ (e: "export", format: ReportExportFormat): void; (e: "action", id: string): void }>();
 const { opened, root, trigger, panel, close, onKeydown } = usePopover();
+const popupStyle = usePopoverBounds(opened, root, 220);
 const choices = computed(() => [
   { format: "xlsx" as const, label: props.messages.exportExcel, extension: ".xlsx" },
   { format: "pdf" as const, label: props.messages.exportPdf, extension: ".pdf" },
@@ -51,7 +53,7 @@ function navigate(event: KeyboardEvent): void {
     <button ref="trigger" type="button" class="mrp-nav mrp-export-trigger" :disabled="busy" aria-haspopup="menu" :aria-expanded="opened" @click="opened = !opened" @keydown="openWithKeyboard">
       <ReportIcon name="download" />{{ messages.exportMenu ?? "导出" }}<ReportIcon name="chevron-down" :size="12" />
     </button>
-    <div v-if="opened" ref="panel" class="mrp-export-panel" role="menu" :aria-label="messages.exportMenu ?? '导出'" @keydown="navigate">
+    <div v-if="opened" ref="panel" class="mrp-export-panel" :style="popupStyle" role="menu" :aria-label="messages.exportMenu ?? '导出'" @keydown="navigate">
       <p>{{ messages.exportMenuDescription ?? "选择文件格式" }}</p>
       <button v-for="item in choices" :key="item.format" type="button" role="menuitem" tabindex="-1" :aria-label="item.label" :disabled="busy" @click="choose(item.format)"><ReportIcon name="file" /><span>{{ item.label }}</span><small aria-hidden="true">{{ item.extension }}</small></button>
       <div v-if="actions?.length" class="mrp-export-extra" role="group">
@@ -68,7 +70,8 @@ function navigate(event: KeyboardEvent): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  min-height: 32px;
+  height: auto;
   padding: 0 10px;
   border: 1px solid var(--mrp-btn-border);
   border-radius: 7px;
@@ -92,7 +95,9 @@ function navigate(event: KeyboardEvent): void {
   z-index: 30;
   right: 0;
   top: calc(100% + 7px);
-  min-width: 205px;
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: auto;
   padding: 6px;
   background: var(--mrp-toolbar-bg);
   color: var(--mrp-toolbar-fg);
@@ -110,7 +115,8 @@ function navigate(event: KeyboardEvent): void {
   align-items: center;
   gap: 9px;
   width: 100%;
-  height: 36px;
+  min-height: 36px;
+  height: auto;
   padding: 0 9px;
   border: 0;
   border-radius: 6px;

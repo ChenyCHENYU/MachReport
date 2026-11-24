@@ -37,7 +37,10 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
     if (closed) throw new ReportRuntimeError("closed", "任务队列已关闭");
     throwIfAborted(request.signal);
     if (running.size >= concurrency && pending.length >= maxQueued) throw new ReportRuntimeError("queue-full", "报表任务队列已满");
-    const id = request.id ?? `report-${++sequence}`;
+    let id = request.id;
+    if (id === undefined) {
+      do { id = `report-${++sequence}`; } while (ids.has(id));
+    }
     if (ids.has(id)) throw new ReportRuntimeError("queue-full", "任务 ID 正在执行或排队");
     const controller = new AbortController();
     let status: ReportTaskStatus = "queued";

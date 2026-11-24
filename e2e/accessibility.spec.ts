@@ -13,6 +13,10 @@ test("预览、搜索、目录及设置的真实可访问树与WCAG自动检查"
   await audit(page, info, "preview");
   await page.getByRole("button", { name: "内容搜索", exact: true }).click();
   await audit(page, info, "search");
+  const search = page.getByRole("textbox", { name: "内容搜索", exact: true });
+  await search.fill("no-match-accessibility-fixture");
+  await expect(page.locator(".mrp-search-hint")).toHaveText("没有匹配内容");
+  await audit(page, info, "search-no-matches");
   await page.keyboard.press("Escape");
   await page.locator(".mrp-directory-trigger").click();
   await audit(page, info, "directory");

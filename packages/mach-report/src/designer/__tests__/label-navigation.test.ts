@@ -81,7 +81,7 @@ describe("label-aware inspector navigation", () => {
     await wrapper.findAll("button").find(item => item.text() === "确认删除")!.trigger("click");
     expect(selected().text()).toContain("2背面");
     await wrapper.get('button[aria-label="撤销"]').trigger("click"); expect(selected().text()).toContain("2正面");
-    expect(wrapper.find(".mr-designer-arrange").exists()).toBe(false);
+    expect(wrapper.find(".mr-canvas-arrange").exists()).toBe(false);
     wrapper.unmount();
   });
   it("names bound fields and symbol kinds with the provided messages, keeping advanced controls discoverable", async () => {
@@ -91,10 +91,20 @@ describe("label-aware inspector navigation", () => {
     await wrapper.setProps({ dataSchemas: { labels: { fields: [{ field: "trace", label: "产品追溯码", type: "text" }] } }, messages: { insertQrcode: "QR Symbol", codeAdvancedSettings: "Encoding options" } });
     const directory = wrapper.findAll("label").find(item => item.text().startsWith("组件目录"))!.get("select");
     expect(directory.findAll("option").at(-1)!.text()).toBe("2 · QR Symbol · 产品追溯码");
+    await wrapper.findAll(".mr-designer-mode button").find(item => item.text() === "设计")!.trigger("click");
+    const symbol = () => wrapper.get('[data-canvas-component="1"]');
+    expect(symbol().attributes("aria-label")).toBe("组件 2 · QR Symbol · 产品追溯码");
+    expect(wrapper.get('[data-canvas-component="0"]').attributes("aria-label")).toBe("组件 1 · 文本 · PRODUCT");
     await directory.setValue("1");
     const advanced = wrapper.get(".mr-code-advanced");
     expect(advanced.attributes("open")).toBeUndefined(); expect(advanced.get("summary").text()).toBe("Encoding options");
     expect(advanced.text()).toContain("留白（模块）");
+    await wrapper.findAll("button").find(item => item.text() === "锁定组件")!.trigger("click");
+    expect(symbol().attributes("aria-description")).toBe("组件锁定仅当前设计会话有效，解锁后可修改内容、样式与位置。");
+    await wrapper.findAll("button").find(item => item.text() === "解锁组件")!.trigger("click");
+    expect(symbol().attributes("aria-description")).toBeUndefined();
+    await wrapper.setProps({ dataSchemas: { labels: { fields: [{ field: "trace", label: "追溯标识", type: "text" }] } } });
+    expect(symbol().attributes("aria-label")).toBe("组件 2 · QR Symbol · 追溯标识");
     expect(wrapper.emitted("update:modelValue")).toBeUndefined();
     wrapper.unmount();
   });

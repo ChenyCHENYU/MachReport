@@ -59,12 +59,20 @@ function collect(value: unknown, stamps: ObjectStamp[], active: Set<object>, bud
 }
 function matches(stamp: ObjectStamp): boolean {
   const { object, keys, values } = stamp;
-  checkObject(object);
   if (Object.getPrototypeOf(object) !== stamp.prototype || Object.getOwnPropertyDescriptor(object, "toJSON")) return false;
   if (stamp.date !== undefined && !Object.is(Date.prototype.getTime.call(object), stamp.date)) return false;
   if (stamp.length !== undefined && (object as unknown[]).length !== stamp.length) return false;
-  const currentKeys = Object.keys(object);
-  return currentKeys.length === keys.length && keys.every((key, index) => currentKeys[index] === key && Object.is(ownValue(object, key), values[index]));
+  const currentKeys = Reflect.ownKeys(object);
+  if (currentKeys.length !== keys.length + Number(stamp.length !== undefined)) return false;
+  let index = 0;
+  for (const key of currentKeys) {
+    if (stamp.length !== undefined && key === "length") continue;
+    if (key !== keys[index]) return false;
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (!descriptor || !descriptor.enumerable || descriptor.get || descriptor.set || !Object.is(descriptor.value, values[index])) return false;
+    index++;
+  }
+  return true;
 }
 /** Exact structural/primitive comparison avoids hashing every byte of unused large strings. */
 export function captureSessionGuard(parts: readonly ReportEditSessionPart[]): () => boolean {

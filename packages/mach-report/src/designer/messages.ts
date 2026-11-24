@@ -1,3 +1,4 @@
+import { TEMPLATE_HISTORY_MESSAGES } from "./history-actions";
 /** 可选设计器独立文案，不把其依赖和配置强加给预览消费者。 */
 const BASE_TEMPLATE_EDITOR_MESSAGES = {
   title: "报表模板设计器",
@@ -34,6 +35,23 @@ const BASE_TEMPLATE_EDITOR_MESSAGES = {
   invalid: "请先修正模板错误，再预览或保存。",
 };
 const PRODUCT_TEMPLATE_EDITOR_MESSAGES = {
+  arrangeSelection: "选区排列",
+  arrangeSelectedCount: "已选 {count} 个组件",
+  arrangeMultipleHint: "按住 Shift 或 Ctrl/⌘ 点击可多选并排列",
+  arrangeFlowReason: "位置由区域版式管理，可修改内容与样式。",
+  arrangeLockedReason: "请先解锁组件，再修改或排列。",
+  arrangeSpacingReason: "等距需要至少 3 个未锁定组件。",
+  arrangeSkippedLocks: "排列时跳过 {count} 个已锁定组件。",
+  imagePreview: "图片缩略图",
+  imageCurrent: "当前图片",
+  imageEmpty: "尚未添加图片",
+  imagePreviewUnavailable: "来源未用于缩略图；可在高级来源中核对。",
+  imageReplace: "替换图片",
+  imageRemove: "移除图片",
+  imageUploading: "正在读取…",
+  imageAdvancedSource: "高级来源",
+  imageInvalidSource: "图片内容无效或超出像素预算，请使用有效的 PNG/JPEG。",
+  imageReadError: "图片读取失败，请重新选择。",
   fieldSearch: "搜索字段名称、编码或单位",
   fieldNoMatches: "没有匹配的字段，仍可输入字段名",
   chartNumeric: "数值口径", chartNumber: "真实数字", chartDecimal: "精确小数文本", chartDigits: "小数位", chartWeight: "权重字段", chartWeightedAverage: "加权平均", chartNumberOptions: "数值与精度",
@@ -247,6 +265,7 @@ const PRODUCT_TEMPLATE_EDITOR_MESSAGES = {
   previewFieldDirectory: "定位字段",
 };
 export const TEMPLATE_EDITOR_MESSAGES = {
+  ...TEMPLATE_HISTORY_MESSAGES,
   locationRemoved: "此项已删除，请在变更记录中核对原值。",
   locationExternal: "此项来自样例或数据契约，请在来源配置中核对。",
   locationUnavailable: "此项没有可用的编辑位置，请核对问题路径。",
@@ -258,11 +277,11 @@ export const TEMPLATE_EDITOR_MESSAGES = {
   viewAdjusted: "模板结构已有变化，已恢复仍有效的工作位置。",
   viewStorageError: "工作位置暂存失败",
   outlineTool: "结构大纲", reuseTool: "片段与样式",
-  fitWidth: "适宽", fitPage: "适页", fitSelection: "选区", wideNavigation: "宽表导航", alignSelection: "对齐选区", leftEdges: "左对齐", centers: "水平居中", rightEdges: "右对齐", topEdges: "顶对齐", middles: "垂直居中", bottomEdges: "底对齐", horizontalSpacing: "水平等距", verticalSpacing: "垂直等距", lockSelection: "锁定位置", unlockSelection: "解锁位置", sessionLock: "位置锁定仅当前设计会话有效。",
+  fitWidth: "适宽", fitPage: "适页", fitSelection: "选区", wideNavigation: "宽表导航", alignSelection: "对齐选区", leftEdges: "左对齐", centers: "水平居中", rightEdges: "右对齐", topEdges: "顶对齐", middles: "垂直居中", bottomEdges: "底对齐", horizontalSpacing: "水平等距", verticalSpacing: "垂直等距", lockSelection: "锁定组件", unlockSelection: "解锁组件", sessionLock: "组件锁定仅当前设计会话有效，解锁后可修改内容、样式与位置。",
   toolsPending: "工具中还有未应用的配置，请先应用或恢复后再保存模板。",
   ...BASE_TEMPLATE_EDITOR_MESSAGES,
   ...PRODUCT_TEMPLATE_EDITOR_MESSAGES,
 };
 /** Newly introduced labels are optional for existing complete message dictionaries. */
 export type TemplateEditorMessages = typeof BASE_TEMPLATE_EDITOR_MESSAGES &
-  Partial<typeof PRODUCT_TEMPLATE_EDITOR_MESSAGES> & Partial<Pick<typeof TEMPLATE_EDITOR_MESSAGES, "locationRemoved" | "locationExternal" | "locationUnavailable" | "locationScope" | "backToReview" | "viewAvailable" | "viewResume" | "viewDismiss" | "viewAdjusted" | "viewStorageError">>;
+  Partial<typeof PRODUCT_TEMPLATE_EDITOR_MESSAGES> & Partial<typeof TEMPLATE_HISTORY_MESSAGES> & Partial<Pick<typeof TEMPLATE_EDITOR_MESSAGES, "locationRemoved" | "locationExternal" | "locationUnavailable" | "locationScope" | "backToReview" | "viewAvailable" | "viewResume" | "viewDismiss" | "viewAdjusted" | "viewStorageError">>;

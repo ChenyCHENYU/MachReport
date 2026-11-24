@@ -3,12 +3,59 @@ import { describe, expect, it, vi } from "vitest";
 import { OutputAssetError, resolvePlanAssets, type ComponentImageContext } from "../output/assets";
 import { renderPlanToPdf } from "../pdf/render-pdf";
 import type { GridCell, PlanComponent, RenderPlan } from "../schema/render-plan";
+import { componentTreeIssue } from "../schema/component-tree";
 
 const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const qr = (): PlanComponent => ({ kind: "qrcode", leftMm: 1, topMm: 1, widthMm: 10, heightMm: 10 });
 const makePlan = (...components: PlanComponent[]): RenderPlan => ({ schemaVersion: "assets", pages: [{ pageWidthMm: 50, pageHeightMm: 50, components }] });
 
 describe("optional image renderer adapters", () => {
+  it("checks scalar grid children once while validating bounds and inspecting existing media", async () => {
+    let reads = 0;
+    const cells: GridCell[][] = Array.from({ length: 200 }, () => Array.from({ length: 40 }, () => ({
+      text: "scalar", get children() { reads++; return undefined; }
+    })));
+    const input = makePlan({ kind: "rect", leftMm: 0, topMm: 0, widthMm: 40, heightMm: 200, grid: { cells } });
+    const result = await resolvePlanAssets(input);
+    expect(result.plan).toBe(input);
+    expect(result.diagnostics).toEqual([]);
+    expect(reads).toBe(8_000);
+  });
+
+  it("preserves tree error precedence over media budgets and counts shared structural occurrences", async () => {
+    const cyclic = qr();
+    cyclic.grid = { cells: [[{ children: [cyclic] }]] };
+    await expect(resolvePlanAssets(makePlan({ ...qr(), imageData: PNG }, cyclic), { maxImageBytes: 1 }))
+      .rejects.toThrow("循环");
+    const shared: PlanComponent = { kind: "rect", leftMm: 0, topMm: 0, widthMm: 10, heightMm: 10, grid: { cells: [[{ text: "shared" }]] } };
+    const components = new Set<unknown>();
+    expect(componentTreeIssue([shared, shared], "$.components", { nodes: 999_997, collection: { components } })?.message).toContain("100万个");
+    expect(components.size).toBe(1);
+  });
+
+  it("still checks nested existing media without adapters and honors cancellation during inspection", async () => {
+    const existing = { ...qr(), imageData: PNG };
+    const input = makePlan({ kind: "rect", leftMm: 0, topMm: 0, widthMm: 20, heightMm: 20, grid: { cells: [[{ children: [existing, existing] }]] } });
+    await expect(resolvePlanAssets(input, { maxImageBytes: 1 })).rejects.toMatchObject({ code: "image-budget-exceeded" });
+    expect((await resolvePlanAssets(input)).plan).toBe(input);
+    const controller = new AbortController(), reason = new Error("cancel media inspection");
+    const cancelled = makePlan({ ...qr(), get imageData() { controller.abort(reason); return PNG; } }, existing);
+    await expect(resolvePlanAssets(cancelled, { signal: controller.signal })).rejects.toBe(reason);
+  });
+
+  it("rejects malformed page, grid, row and child containers even without asset adapters", async () => {
+    const malformed: unknown[] = [
+      { schemaVersion: "test", pages: [{ pageWidthMm: 50, pageHeightMm: 50, components: null }] },
+      makePlan({ ...qr(), grid: { cells: {} } } as unknown as PlanComponent),
+      makePlan({ ...qr(), grid: { cells: [null] } } as unknown as PlanComponent),
+      makePlan({ ...qr(), grid: { cells: [[{ children: {} }]] } } as unknown as PlanComponent),
+    ];
+    for (const input of malformed) await expect(resolvePlanAssets(input as RenderPlan)).rejects.toBeInstanceOf(TypeError);
+    await expect(resolvePlanAssets(malformed[0] as RenderPlan, { assetBudget: { maxAssets: 0 } })).rejects.toBeInstanceOf(RangeError);
+    const cyclic = qr(); cyclic.grid = { cells: [[{ children: [cyclic] }]] };
+    await expect(resolvePlanAssets(makePlan({ ...qr(), grid: { cells: {} } } as unknown as PlanComponent, cyclic))).rejects.toThrow("循环");
+  });
+
   it("reuses ordinary grid rows without scheduling a Promise for every scalar cell", async () => {
     const grid = { cells: Array.from({ length: 100 }, () => Array.from({ length: 100 }, () => ({ text: "ordinary" }))) };
     const input = makePlan({ kind: "rect", leftMm: 0, topMm: 0, widthMm: 20, heightMm: 20, grid });

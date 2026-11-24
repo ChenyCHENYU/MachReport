@@ -33,7 +33,7 @@ import { repeatTemplatePages } from "./record-pages";
 import { PaginateCellLimitError, PaginatePageLimitError } from "./pagination-errors";
 export { PaginateCellLimitError, PaginatePageLimitError, PaginateChartComponentLimitError } from "./pagination-errors";
 
-import { createColumnVisualResolvers, type ColumnVisualResolver } from "./column-visual";
+import { iterateColumnVisualResolvers, type ColumnVisualResolver } from "./column-visual";
 import { createGroupHeaderRows } from "./group-header-cache";
 import type { ListColumn, ListComponent, ListGroupBy } from "./list-model";
 import type { ReportTemplateDataContract } from "../source/template-compatibility";
@@ -134,6 +134,9 @@ interface WorkingPage {
   components: PlanComponent[];
 }
 
+/** Private work checkpoints never escape the public page iterator. */
+export type PaginationStep = PlanPage | undefined;
+
 function makeWorkingPage(page: TemplatePage): WorkingPage {
   return {
     widthMm: page.widthMm,
@@ -216,7 +219,7 @@ function rawCellValue(value: unknown): GridCell["value"] {
   return undefined;
 }
 
-function interList(list: ListComponent, measurer: TextMeasurer, rows: readonly DataRow[] = [], signal?: AbortSignal): ListInterning {
+function* iterateListInterning(list: ListComponent, measurer: TextMeasurer, rows: readonly DataRow[] = [], signal?: AbortSignal, cooperative = false): Generator<undefined, ListInterning> {
   const fontSizePt = list.fontSizePt ?? DEFAULT_FONT_PT;
   const paddingMm = list.paddingMm ?? 1;
 
@@ -273,11 +276,12 @@ function interList(list: ListComponent, measurer: TextMeasurer, rows: readonly D
   const headerGrid = resolveListHeader(prepareMatrixHeader(list, measurer), colWidthsMm, {
     cells: [headerCells], colWidthsMm, rowHeightsMm: [headerHeight], paddingMm
   });
+  const visuals = yield* iterateColumnVisualResolvers(list.columns, rows, signal, cooperative);
 
   return {
     fontSizePt,
     paddingMm,
-    visuals: createColumnVisualResolvers(list.columns, rows, signal),
+    visuals,
     visibility: list.columns.map(column => column.visibleWhen ? compileReportPredicate(column.visibleWhen) : undefined),
     ruleReaders: list.columns.map(column => column.rules?.map(rule => compileReportPredicate(rule.when))),
     cellStyles,
@@ -292,6 +296,13 @@ function interList(list: ListComponent, measurer: TextMeasurer, rows: readonly D
     colWidthsMm,
     columns: list.columns
   };
+}
+
+function interList(list: ListComponent, measurer: TextMeasurer, rows: readonly DataRow[] = [], signal?: AbortSignal): ListInterning {
+  const work = iterateListInterning(list, measurer, rows, signal);
+  let next = work.next();
+  while (!next.done) next = work.next();
+  return next.value;
 }
 
 function resolveListHeader(custom: PlanGrid | undefined, widths: number[], fallback: PlanGrid): PlanGrid {
@@ -480,6 +491,7 @@ interface ListPageContext {
   signal?: AbortSignal;
   formula?: FormulaAdapter;
   prepared: WeakMap<ListComponent, PreparedListData>;
+  cooperative: boolean;
   startTop?: number;
   flow?: boolean;
   finished?: (bottom: number) => void;
@@ -626,7 +638,7 @@ function scaleList(list: ListComponent): ListComponent {
   return scale === 1 ? projected : { ...projected, columns: projected.columns.map((column) => ({ ...column, widthMm: column.widthMm * scale })) };
 }
 interface DetailContext { list: ListComponent; inter: ListInterningWithFloor; rows: Map<string, DataRow[]>; sources: Map<DataRow, PlanTableFragment["source"]> }
-function detailContext(list: ListComponent, rows: DataRow[], context: ListPageContext): DetailContext | undefined {
+function* detailContext(list: ListComponent, rows: DataRow[], context: ListPageContext): Generator<PaginationStep, DetailContext | undefined> {
   const detail = list.detail;
   if (!detail) return undefined;
   const parentKeys = new Set<string>();
@@ -641,7 +653,8 @@ function detailContext(list: ListComponent, rows: DataRow[], context: ListPageCo
     matched.push(row);
   }
   const childList = scaleList({ ...list, id: `${list.id ?? list.dataset}:detail`, dataset: detail.dataset, rowKey: detail.rowKey, revisionField: detail.revisionField, sourceTokenField: detail.sourceTokenField, computed: undefined, columns: detail.columns, headerGrid: undefined, rowHeightMm: detail.rowHeightMm ?? list.rowHeightMm, detail: undefined });
-  return { list: childList, inter: { ...interList(childList, context.measurer, matched, context.signal), rowHeightFloorMm: childList.rowHeightMm ?? 0 }, rows: buckets, sources: checkedRowSources(childList, matched) };
+  const interned = yield* iterateListInterning(childList, context.measurer, matched, context.signal, context.cooperative);
+  return { list: childList, inter: { ...interned, rowHeightFloorMm: childList.rowHeightMm ?? 0 }, rows: buckets, sources: checkedRowSources(childList, matched) };
 }
 function validRelationKey(value: unknown): boolean {
   return typeof value === "string" && !!value.trim() || typeof value === "number" && Number.isFinite(value);
@@ -650,7 +663,7 @@ function relationKey(value: unknown): string {
   if (!validRelationKey(value)) throw new Error("主从关联键必须是非空字符串或有限数字");
   return groupingKey(value);
 }
-function* placeDetails(master: ListComponent, row: DataRow, detail: DetailContext | undefined, context: ListPageContext, writer: ListPageWriter): Generator<PlanPage> {
+function* placeDetails(master: ListComponent, row: DataRow, detail: DetailContext | undefined, context: ListPageContext, writer: ListPageWriter): Generator<PaginationStep> {
   if (!detail) return;
   const rows = detail.rows.get(relationKey(row[master.detail!.parentKey])) ?? [];
   if (!rows.length) return;
@@ -658,10 +671,12 @@ function* placeDetails(master: ListComponent, row: DataRow, detail: DetailContex
   if (master.detail!.label) writer.placeGridRow({ ...buildSpanRow(detail.inter, context.measurer, master.detail!.label, new Map(), {}, detail.list.columns.length), table }, "listdl", "group-header");
   if (master.detail!.header !== false) writer.placeGridRow({ grid: detail.inter.headerGrid, heightMm: detail.inter.headerHeightMm, table }, "listdh", "header");
   yield* context.takePages();
+  let work = 0;
   for (const child of rows) {
     checkPaginationAbort(context.signal);
     writer.placeGridRow({ ...buildRowGridFast(detail.inter, child, context.measurer), table }, "listdr", "body", detail.sources.get(child));
     yield* context.takePages();
+    if (context.cooperative && ++work % 32 === 0) yield;
   }
 }
 interface PreparedListData { list: ListComponent; rows: DataRow[]; sources?: Map<DataRow, PlanTableFragment["source"]>; treeRows?: WeakMap<DataRow, TreeRow>; totalRows?: DataRow[]; matrix?: MatrixLayoutMetadata }
@@ -711,17 +726,35 @@ function ensureFlowListStart(list: ListComponent, inter: ListInterningWithFloor,
   if (templatePage.layout === "wide") { current.marginTopMm = 0; current.marginBottomMm = 0; }
   context.startTop = Math.max(current.marginTopMm, headerBottom(templatePage));
 }
-function* paginateList(list: ListComponent, input: DataRow[], context: ListPageContext): Generator<PlanPage> {
+function* paginateList(list: ListComponent, input: DataRow[], context: ListPageContext): Generator<PaginationStep> {
   const prepared = prepareListData(list, input, context);
+  if (context.cooperative) yield;
   const rows = prepared.rows;
   list = prepared.list;
   if (list.layout === "wide") context.current.widthMm = Math.max(context.current.widthMm, list.leftMm + list.widthMm + context.current.marginRightMm);
   const sources = prepared.sources ?? checkedRowSources(list, rows), scaled = scaleList(list), groups = groupsFor(scaled);
-  const inter = { ...interList(scaled, context.measurer, rows, context.signal), rowHeightFloorMm: scaled.rowHeightMm ?? 0, matrix: prepared.matrix, ...(prepared.treeRows ? { tree: { list: scaled, rows: prepared.treeRows } } : {}) };
+  const interned = yield* iterateListInterning(scaled, context.measurer, rows, context.signal, context.cooperative);
+  const inter = { ...interned, rowHeightFloorMm: scaled.rowHeightMm ?? 0, matrix: prepared.matrix, ...(prepared.treeRows ? { tree: { list: scaled, rows: prepared.treeRows } } : {}) };
   ensureFlowListStart(scaled, inter, rows, context);
-  const writer = createListPageWriter(scaled, inter, context), detail = detailContext(scaled, rows, context);
+  const writer = createListPageWriter(scaled, inter, context), detail = yield* detailContext(scaled, rows, context);
+  if (context.cooperative) yield;
   const groupHeaderRow = createGroupHeaderRows((label, style) => buildSpanRow(inter, context.measurer, label, new Map(), style ?? {}, scaled.columns.length));
   let nextRow: GridRow | undefined;
+  function placeGroupHeader(unit: Extract<RowUnit, { kind: "groupHeader" }>): void {
+    const row = groupHeaderRow(unit.depth, unit.firstRow, unit.label, unit.group.headerStyle);
+    if (unit.group.keepWithNext !== false) {
+      nextRow ??= buildRowGridFast(inter, unit.firstRow, context.measurer);
+      let followingHeaders = 0;
+      for (let depth = unit.depth + 1; depth < groups.length; depth++) {
+        const group = groups[depth]!, label = (group.headerTemplate ?? "{value}").replace(/\{value\}/g, cellText(unit.firstRow[group.field]));
+        followingHeaders += groupHeaderRow(depth, unit.firstRow, label, group.headerStyle).heightMm;
+      }
+      writer.keepTogether(row.heightMm + followingHeaders + nextRow.heightMm);
+    }
+    writer.placeGridRow(row, "listg", "group-header");
+    if (unit.group.repeatHeader) writer.setGroupHeader(unit.depth, row);
+  }
+  let work = 0;
   for (const unit of listRowUnits(rows, groups)) {
     checkPaginationAbort(context.signal);
     if (unit.kind === "row") {
@@ -730,24 +763,14 @@ function* paginateList(list: ListComponent, input: DataRow[], context: ListPageC
       yield* context.takePages();
       yield* placeDetails(scaled, unit.row, detail, context, writer);
     } else if (unit.kind === "groupHeader") {
-      const row = groupHeaderRow(unit.depth, unit.firstRow, unit.label, unit.group.headerStyle);
-      if (unit.group.keepWithNext !== false) {
-        nextRow ??= buildRowGridFast(inter, unit.firstRow, context.measurer);
-        let followingHeaders = 0;
-        for (let depth = unit.depth + 1; depth < groups.length; depth++) {
-          const group = groups[depth]!, label = (group.headerTemplate ?? "{value}").replace(/\{value\}/g, cellText(unit.firstRow[group.field]));
-          followingHeaders += groupHeaderRow(depth, unit.firstRow, label, group.headerStyle).heightMm;
-        }
-        writer.keepTogether(row.heightMm + followingHeaders + nextRow.heightMm);
-      }
-      writer.placeGridRow(row, "listg", "group-header");
-      if (unit.group.repeatHeader) writer.setGroupHeader(unit.depth, row);
+      placeGroupHeader(unit);
     } else if (unit.kind === "subtotal") {
       const fields = unit.group.subtotal ?? [], aggregates = unit.group.aggregates ?? [];
       const row = buildSpanRow(inter, context.measurer, unit.label, summaryValues(scaled.columns, unit.rows, fields, aggregates), unit.group.subtotalStyle ?? {}, labelSpanFor(scaled.columns, [...fields, ...aggregates.map((item) => item.field)]));
       writer.placeGridRow(row, "listst", "subtotal");
     } else writer.setGroupHeader(unit.depth);
     yield* context.takePages();
+    if (context.cooperative && ++work % 32 === 0) yield;
   }
   placeGrandTotal(scaled, prepared.totalRows ?? rows, inter, context, writer);
   context.finished?.(writer.bottom());
@@ -807,7 +830,7 @@ function flowListHeight(list: ListComponent, context: ListPageContext): number {
   const inter = { ...interList(scaled, context.measurer, prepared.rows, context.signal), rowHeightFloorMm: scaled.rowHeightMm ?? 0 };
   return (scaled.header === false ? 0 : inter.headerHeightMm) + prepared.rows.reduce((height, row) => height + buildRowGridFast(inter, row, context.measurer).heightMm, 0);
 }
-function* paginatePageContent(context: ListPageContext): Generator<PlanPage> {
+function* paginatePageContent(context: ListPageContext): Generator<PaginationStep> {
   const { templatePage, current } = context;
   const indices = new Map(templatePage.components.map((component, index) => [component, index]));
   const place = (list: ListComponent, startTop?: number, finished?: (bottom: number) => void) => {
@@ -816,7 +839,7 @@ function* paginatePageContent(context: ListPageContext): Generator<PlanPage> {
     return paginateList(list, Array.isArray(rows) ? rows : [], { ...context, tableId: `${context.tableId}:${indices.get(list)}`, startTop, finished, flow: !!templatePage.flow });
   };
   if (templatePage.flow) {
-    yield* paginateFlowPage({ page: templatePage, active: () => checkPaginationAbort(context.signal),
+    yield* paginateFlowPage({ page: templatePage, cooperative: context.cooperative, active: () => checkPaginationAbort(context.signal),
       top: () => Math.max(current.marginTopMm, headerBottom(templatePage)),
       bottom: () => toContentBottom(templatePage, current),
       append: component => { current.components.push(...context.resolveChart(component)); },
@@ -828,14 +851,16 @@ function* paginatePageContent(context: ListPageContext): Generator<PlanPage> {
     });
     return;
   }
+  let work = 0;
   for (const component of templatePage.components) {
     if (isPageAnchor(component)) continue;
     if (component.kind === "list") yield* place(component);
     else current.components.push(...context.resolveChart(component));
+    if (context.cooperative && ++work % 32 === 0) yield;
   }
 }
 /** Internal generator retains the active page plus at most the row transition queue. */
-function* iteratePages(template: ReportTemplate, datasets: DatasetRows, options: PaginateOptions, warnings: string[], totalPages?: number, prepared = new WeakMap<ListComponent, PreparedListData>(), statistics?: Pick<PaginateResult, "chartComponents">): Generator<PlanPage> {
+function* iteratePages(template: ReportTemplate, datasets: DatasetRows, options: PaginateOptions, warnings: string[], totalPages?: number, prepared = new WeakMap<ListComponent, PreparedListData>(), statistics?: Pick<PaginateResult, "chartComponents">, cooperative = false): Generator<PaginationStep> {
   let sequence = 0, pageNumber = 0, actualCells = 0;
   const measurer = createTextMeasurementCache(options.measurer ?? heuristicMeasurer);
   const resolveChart = createChartResolver(datasets, options.signal, options.maxChartComponents);
@@ -854,7 +879,7 @@ function* iteratePages(template: ReportTemplate, datasets: DatasetRows, options:
       ready.push(outputPage(templatePage, current, anchors, ++pageNumber, isFinal, totalPages));
     };
     const takePages = () => { const pages = ready; ready = []; return pages; };
-    yield* paginatePageContent({ templatePage, current, warnings, nextId, pushCurrent, takePages, datasets, resolveChart, signal: options.signal, formula: options.formula, prepared,
+    yield* paginatePageContent({ templatePage, current, warnings, nextId, pushCurrent, takePages, datasets, resolveChart, signal: options.signal, formula: options.formula, prepared, cooperative,
       measurer, mmPerRow: options.mmPerRow ?? 0, tableId: `table:${pageIndex}` });
     pushCurrent(true); yield* takePages();
   }
@@ -864,7 +889,7 @@ function* iteratePages(template: ReportTemplate, datasets: DatasetRows, options:
 export function countTemplatePages(template: ReportTemplate, datasets: DatasetRows, options: PaginateOptions = {}): number {
   validatePaginateOptions(options);
   let count = 0;
-  for (const _page of iteratePages(template, datasets, { ...options, onWarning: undefined }, [])) count++;
+  for (const page of iteratePages(template, datasets, { ...options, onWarning: undefined }, [])) if (page) count++;
   return count;
 }
 /** Genuine page-level layout. With total-page anchors, use knownTotalPages or a bounded counting pass. */
@@ -877,10 +902,11 @@ export function* paginateTemplatePagesWithStats(template: ReportTemplate, datase
   const needsTotal = hasTotalAnchor(template);
   const prepared = new WeakMap<ListComponent, PreparedListData>();
   let total = options.knownTotalPages;
-  if (needsTotal && total === undefined) { total = 0; for (const _page of iteratePages(template, datasets, options, [], undefined, prepared)) total++; }
+  if (needsTotal && total === undefined) { total = 0; for (const page of iteratePages(template, datasets, options, [], undefined, prepared)) if (page) total++; }
   const warnings: string[] = [];
   let delivered = 0;
   for (const page of iteratePages(template, datasets, options, warnings, total, prepared, statistics)) {
+    if (!page) continue;
     for (; delivered < warnings.length; delivered++) options.onWarning?.(warnings[delivered]!);
     yield page;
   }
@@ -891,25 +917,26 @@ export function paginateTemplate(template: ReportTemplate, datasets: DatasetRows
   validatePaginateOptions(options);
   const warnings: string[] = [];
   const statistics = { chartComponents: 0 };
-  const pages = [...iteratePages(template, datasets, options, warnings, options.knownTotalPages, undefined, statistics)];
+  const pages: PlanPage[] = [];
+  for (const page of iteratePages(template, datasets, options, warnings, options.knownTotalPages, undefined, statistics)) if (page) pages.push(page);
   return collectedResult(template, options, pages, warnings, statistics);
 }
 
 /** Async callers own their template/datasets across yields. The one-pass layout
- * shares synchronous output semantics and yields between bounded page slices. */
+ * shares synchronous output semantics and yields within oversized pages too. */
 export async function paginateTemplateAsync(template: ReportTemplate, datasets: DatasetRows, options: PaginateOptions = {}): Promise<PaginateResult> {
   validatePaginateOptions(options);
   checkPaginationAbort(options.signal);
   const warnings: string[] = [], pages: PlanPage[] = [];
   const statistics = { chartComponents: 0 };
-  let sliceStart = performance.now(), slicePages = 0;
-  for (const page of iteratePages(template, datasets, options, warnings, options.knownTotalPages, undefined, statistics)) {
-    pages.push(page);
-    // Timer tasks can deliver a cancel click or superseding query before the next page.
-    if (++slicePages >= 8 || performance.now() - sliceStart >= 8) {
+  let sliceStart = performance.now(), sliceSteps = 0;
+  for (const page of iteratePages(template, datasets, options, warnings, options.knownTotalPages, undefined, statistics, true)) {
+    if (page) pages.push(page);
+    // Internal checkpoints let timer tasks run before a giant page is complete.
+    if (++sliceSteps >= 8 || performance.now() - sliceStart >= 8) {
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       checkPaginationAbort(options.signal);
-      sliceStart = performance.now(); slicePages = 0;
+      sliceStart = performance.now(); sliceSteps = 0;
     }
   }
   checkPaginationAbort(options.signal);

@@ -43,6 +43,7 @@ try {
   run(process.execPath, ["without-vue.mjs"]);
   run(process.execPath, ["without-vue.cjs"]);
   symlinkSync(dirname(packageRequire.resolve("vue/package.json")), resolve(scratch, "node_modules/vue"), "dir");
+  writeFileSync(resolve(scratch, "font.ttf"), readFileSync(resolve(packageDir, "src/pdf/__tests__/fixtures/cjk-outline.ttf")));
 
   const runtime = `
 const documents = server.createMemoryReportDocumentStore();
@@ -121,6 +122,21 @@ const automatic = nodeServer.createNodeAutoReportExporter({ mode: "worker" });
 try {
   const isolated = await automatic.exportPrepared({ prepared, format: "xlsx" });
   if (isolated.bytes[0] !== 80 || isolated.execution.mode !== "worker" || !isolated.execution.hardCancellation) throw new Error("Packed automatic Node encoding failed");
+  const fontFixture = await (await import("node:fs/promises")).readFile("font.ttf");
+  const fontBytes = Uint8Array.from(fontFixture);
+  const fontFaces = { regular: fontBytes, bold: fontBytes, italic: fontBytes, boldItalic: fontBytes };
+  const fontPage = core.createTemplate().page(80, 70);
+  for (const [index, style] of [{}, { bold: true }, { italic: true }, { bold: true, italic: true }].entries()) {
+    fontPage.text("炼钢日报", { leftMm: 4, topMm: 4 + index * 12, widthMm: 70, heightMm: 10 }, style);
+  }
+  const fontRuntime = server.createReportRuntime({ reports: { fonts: { template: fontPage.build(), datasets: {} } } });
+  const fontPrepared = await fontRuntime.prepare({ reportIds: ["fonts"], pdf: { customFontFaces: fontFaces } });
+  const fontOutput = await automatic.exportPrepared({ prepared: fontPrepared, format: "pdf", pdf: { customFontFaces: fontFaces }, fidelity: "strict" });
+  if (fontOutput.execution.mode !== "worker" || fontBytes.byteLength !== fontFixture.byteLength || !fontBytes.every((byte, index) => byte === fontFixture[index])) throw new Error("Packed font Worker detached or mutated host bytes");
+  // Read with the published codec's own PDF document class; no private PDF dependency is installed.
+  const decodedFonts = await pdfResult.pdfDoc.constructor.load(fontOutput.bytes);
+  const fontResources = decodedFonts.context.enumerateIndirectObjects().filter(([, object]) => typeof object.entries === "function" && object.entries().some(([key, value]) => key.toString() === "/Subtype" && value.toString() === "/Type0"));
+  if (decodedFonts.getPageCount() !== 1 || fontResources.length !== 1 || fontOutput.diagnostics.length) throw new Error("Packed font Worker lost shared faces or strict PDF fidelity");
 } finally { automatic.dispose(); }
 const confirmedPdf = await runtime.exportPrepared({ prepared, format: "pdf" });
 if (confirmedPdf.bytes[0] !== 37 || confirmedPdf.stats.pages !== prepared.plan.pages.length) throw new Error("Packed prepared output failed");
@@ -309,7 +325,7 @@ void consume;
   const { build } = await import(pathToFileURL(packageRequire.resolve("vite")).href);
   await build({ root: scratch, configFile: false, logLevel: "error", worker: { format: "es" }, build: { outDir: resolve(scratch, "browser-dist"), lib: { entry: resolve(scratch, "worker-consumer.js"), formats: ["es"], fileName: "worker-consumer" } } });
   if (!readdirSync(resolve(scratch, "browser-dist/assets")).some(file => /report-encoding-worker.*\.js$/.test(file))) throw new Error("Published encoding Worker failed production bundling");
-  console.log("Packed npm consumer checked: Vue-free core/Node entries, ESM/CJS runtime, real Worker/streaming XLSX/PDF bytes, all public TypeScript entries, licensing and README");
+  console.log("Packed npm consumer checked: Vue-free core/Node entries, ESM/CJS runtime, native Worker shared-font PDF readback, streaming XLSX/PDF bytes, all public TypeScript entries, licensing and README");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

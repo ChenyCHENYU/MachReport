@@ -39,17 +39,20 @@ async function mountWide() {
 
 describe("宽表预览", () => {
   it("合并尺寸观察回调，在下一帧更新布局并在卸载时取消", async () => {
-    let notify!: () => void;
-    const disconnect = vi.fn();
+    const observers: Array<{ notify(): void; observed?: Element; disconnect: ReturnType<typeof vi.fn> }> = [];
     vi.stubGlobal("ResizeObserver", class {
-      constructor(callback: () => void) { notify = callback; }
-      observe() {}
-      disconnect = disconnect;
+      observed?: Element;
+      constructor(readonly notify: () => void) { observers.push(this); }
+      observe(element: Element) { this.observed = element; }
+      disconnect = vi.fn();
     });
     let frame = 0;
     const request = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(() => ++frame);
     const cancel = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
     const wrapper = await mountWide();
+    const viewport = observers.find(observer => observer.observed === wrapper.find(".mrp-body").element);
+    expect(viewport).toBeDefined();
+    const notify = () => viewport!.notify();
     const readHeight = vi.fn(() => 400);
     Object.defineProperty(wrapper.find(".mrp-body").element, "clientHeight", { get: readHeight });
     const before = request.mock.calls.length;
@@ -65,9 +68,9 @@ describe("宽表预览", () => {
     const pendingId = request.mock.results[next]!.value;
     wrapper.unmount(); wrappers.pop();
     expect(cancel).toHaveBeenCalledWith(pendingId);
-    expect(disconnect).toHaveBeenCalledOnce();
+    for (const observer of observers) expect(observer.disconnect).toHaveBeenCalledOnce();
     const count = request.mock.calls.length;
-    notify();
+    for (const observer of observers) observer.notify();
     expect(request.mock.calls.length).toBe(count);
   });
   it("默认实际字号，纸张与宽表分别恢复缩放偏好", async () => {

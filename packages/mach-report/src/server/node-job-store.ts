@@ -100,6 +100,7 @@ export async function openFileReportJobStore(options: FileReportJobStoreOptions)
   try { state = await loadRecords(directory, budget); }
   catch (error) { await lock.handle.close(); await fs.unlink(lock.file); throw error; }
   let closed = false, pending = Promise.resolve();
+  let closePromise: Promise<void> | undefined;
   const ensureOpen = () => { if (closed) throw new ReportJobError("closed", "持久任务存储已关闭"); };
   const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
     ensureOpen();
@@ -162,10 +163,17 @@ export async function openFileReportJobStore(options: FileReportJobStoreOptions)
     readTombstone: async (scope, id) => { ensureOpen(); checkJobIdentity(scope, id); await pending; const value = state.tombstones.get(fileName(scope, id)); return value ? cloneJob(value.value) : undefined; },
     candidates: async (now, limit) => { ensureOpen(); await pending; return Array.from(state.records.values(), (value) => value.record).filter((record) => runnableJob(record, now)).sort((a, b) => a.createdAt - b.createdAt).slice(0, limit).map(cloneJob); },
     compareAndSwap: persist, prune,
-    close: async () => {
-      if (closed) return; closed = true; await pending; await lock.handle.close();
-      const value = await readOptional(lock.file);
-      if (value && (JSON.parse(value) as { token: string }).token === lock.token) await fs.unlink(lock.file);
+    close: () => {
+      if (!closePromise) {
+        closed = true;
+        closePromise = (async () => {
+          await pending;
+          await lock.handle.close();
+          const value = await readOptional(lock.file);
+          if (value && (JSON.parse(value) as { token: string }).token === lock.token) await fs.unlink(lock.file);
+        })();
+      }
+      return closePromise;
     }
   };
 }

@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { PlanComponent } from "../schema/render-plan";
 import type { ReportPageFlow } from "../layout/flow";
-import { reportFlowGroups, validateReportPageFlow } from "../layout/flow";
+import { validatedReportFlowGroups, validateReportPageFlow } from "../layout/flow";
 import { paginateTemplate, type ReportTemplate } from "../layout/paginate";
 
 function manyRegions(count: number) {
@@ -20,7 +20,7 @@ describe("flow region validation work", () => {
     const { components, flow, reads } = manyRegions(1000);
     validateReportPageFlow(components, flow);
     expect(reads()).toBeLessThanOrEqual(components.length * 2);
-    const groups = reportFlowGroups(components, flow);
+    const groups = validatedReportFlowGroups(components, flow);
     expect(groups).toHaveLength(1000);
     groups.forEach((group, index) => {
       expect(group.band).toBe(flow.bands[index]);
@@ -32,7 +32,7 @@ describe("flow region validation work", () => {
     const components: PlanComponent[] = ["__proto__", "constructor", "a:b"].map((nid, index) => ({ kind: "text", nid, leftMm: index * 20, topMm: 0, widthMm: 20, heightMm: 4, text: nid }));
     const flow = { bands: [{ componentIds: ["constructor", "__proto__", "a:b"], topMm: 0, heightMm: 4 }] };
     validateReportPageFlow(components, flow);
-    expect(reportFlowGroups(components, flow)[0]!.components).toEqual([components[1], components[0], components[2]]);
+    expect(validatedReportFlowGroups(components, flow)[0]!.components).toEqual([components[1], components[0], components[2]]);
   });
 
   it("rejects missing/duplicate/anchored ids and out-of-band geometry before layout", () => {

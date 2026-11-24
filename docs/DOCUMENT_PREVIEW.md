@@ -45,3 +45,5 @@ const window = await source.load({ fromPage: 0, limit: 3, signal })
 实例暴露 `gotoPage(一基页码)`、`reload()`、`cancel()`、`export('pdf'|'xlsx')` 和只读 `state`。`export()` 返回验证后的结果，界面菜单负责下载。`loaded` 回传清单副本，`error` 回传可展示的错误，`exported` 回传完整输出。文案复用 `messages` 和配置中心，可覆盖 `documentBuilding/documentComplete/documentFailed/documentRefresh/documentLoading/documentCancel/documentFullExport`。
 
 这减少传输与前端计划常驻量。输入获取、聚合、矩阵和最终文件编码仍受各自预算约束，不代表后端可以无界输入或无限制生成。
+
+Node 文件文档存储的 `close()` 立即拒绝新操作，等待已接收的页读写完成后关闭句柄并释放目录锁。并发或重复调用等待同一次实际关闭；锁释放失败继续向所有调用方报告，不将重复调用伪装为成功。关闭完成后再用旧实例调用 `close()` 不会移除新实例的锁。

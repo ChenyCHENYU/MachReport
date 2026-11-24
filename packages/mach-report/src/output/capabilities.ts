@@ -122,18 +122,20 @@ function collectComponentDiagnostics(comp: PlanComponent, format: OutputFormat, 
     collectGridDiagnostics(comp, format, pageIndex, componentIndex, componentPath, diagnostics, visited);
 }
 
-function nestedExcelIssue(child: PlanComponent, width: number, height: number): Pick<OutputDiagnostic, "code" | "message"> | undefined {
+function nestedExcelIssue(child: PlanComponent): Pick<OutputDiagnostic, "code" | "message"> | undefined {
   if (child.grid) return { code: "nested-components-omitted", message: "XLSX cannot place a nested grid inside a single cell; the nested grid is omitted." };
-  const textIssue = nestedExcelTextIssue(child);
-  if (textIssue) return textIssue;
-  if (isImageBackedComponent(child) && (child.leftMm < 0 || child.topMm < 0 || child.leftMm + child.widthMm > width + 0.001 || child.topMm + child.heightMm > height + 0.001)) return { code: "unsupported-style", message: "XLSX cannot clip a child image to a cell; it retains the original image dimensions." };
+  return nestedExcelTextIssue(child);
 }
 function nestedExcelInspector(comp: PlanComponent): (child: PlanComponent, row: number, column: number, cell: GridCell | null) => Pick<OutputDiagnostic, "code" | "message"> | undefined {
   let bounds: Map<string, { widthMm: number; heightMm: number }> | undefined;
   return (child, row, column, cell) => {
+    const issue = nestedExcelIssue(child);
+    if (issue || !isImageBackedComponent(child)) return issue;
+    // Text and unsupported nested grids do not need clipping geometry for every cell.
     bounds ??= new Map(resolveGridLayout(comp.grid!, comp.widthMm, comp.heightMm).cells.map(box => [`${box.ri}:${box.ci}`, box]));
     const box = bounds.get(`${row}:${column}`), padding = 2 * (comp.grid?.paddingMm ?? 0.5);
-    return nestedExcelIssue(child, (box?.widthMm ?? 0) - padding - (cell?.indentMm ?? 0), (box?.heightMm ?? 0) - padding);
+    const width = (box?.widthMm ?? 0) - padding - (cell?.indentMm ?? 0), height = (box?.heightMm ?? 0) - padding;
+    if (child.leftMm < 0 || child.topMm < 0 || child.leftMm + child.widthMm > width + 0.001 || child.topMm + child.heightMm > height + 0.001) return { code: "unsupported-style", message: "XLSX cannot clip a child image to a cell; it retains the original image dimensions." };
   };
 }
 function collectGridDiagnostics(comp: PlanComponent, format: OutputFormat, pageIndex: number, componentIndex: number, componentPath: readonly number[], diagnostics: DiagnosticSink, visited: ReadonlySet<PlanComponent>): void {

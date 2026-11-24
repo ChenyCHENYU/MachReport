@@ -1,5 +1,6 @@
 import { computed, ref, shallowRef } from "vue";
 import { applyHistoryFrame, createHistoryFrame, historyFrameBytes, type HistoryFrame } from "./history-patch";
+import type { TemplateHistoryAction } from "./history-actions";
 
 /** Session-only coordinates are bounded and never serialized into a report document. */
 export interface TemplateHistoryContext {
@@ -10,10 +11,17 @@ export interface TemplateHistoryContext {
   fieldIndex?: number;
   section?: "fields" | "component" | "template" | "tools" | "advanced";
 }
-type ContextFrame = HistoryFrame & { view?: { before: TemplateHistoryContext; after: TemplateHistoryContext } };
+type ContextFrame = HistoryFrame & { action?: TemplateHistoryAction; view?: { before: TemplateHistoryContext; after: TemplateHistoryContext } };
 const copyContext = (context: TemplateHistoryContext): TemplateHistoryContext => ({ ...context, ...(context.componentIndices ? { componentIndices: context.componentIndices.slice() } : {}) });
-const frameBytes = (frame: ContextFrame) => historyFrameBytes(frame) + (frame.view ? 128 + ((frame.view.before.componentIndices?.length ?? 0) + (frame.view.after.componentIndices?.length ?? 0)) * 8 : 0);
-const withContext = (frame: HistoryFrame, context?: TemplateHistoryContext): ContextFrame => context ? { ...frame, view: { before: copyContext(context), after: copyContext(context) } } : frame;
+const frameBytes = (frame: ContextFrame) => historyFrameBytes(frame) + (frame.action?.length ?? 0) * 2 + (frame.view ? 128 + ((frame.view.before.componentIndices?.length ?? 0) + (frame.view.after.componentIndices?.length ?? 0)) * 8 : 0);
+const withContext = (frame: HistoryFrame, context?: TemplateHistoryContext, action?: TemplateHistoryAction): ContextFrame => ({ ...frame, ...(action ? { action } : {}), ...(context ? { view: { before: copyContext(context), after: copyContext(context) } } : {}) });
+
+/** Pruning changes array length; checkpoint cadence follows the retained delta chain. */
+function needsCheckpoint(frames: readonly HistoryFrame[]): boolean {
+  const first = Math.max(0, frames.length - 19);
+  for (let index = frames.length - 1; index >= first; index--) if (frames[index]!.kind === "snapshot") return false;
+  return true;
+}
 
 /** Private reversible deltas retain invalid input too; checkpoints bound reconstruction work. */
 export function useTemplateHistory(initial: string, budget = { entries: 100, bytes: 16 * 1024 * 1024 }) {
@@ -23,6 +31,8 @@ export function useTemplateHistory(initial: string, budget = { entries: 100, byt
   const value = ref(initial);
   const canUndo = computed(() => cursor.value > 0);
   const canRedo = computed(() => cursor.value + 1 < frames.value.length);
+  const undoAction = computed(() => canUndo.value ? frames.value[cursor.value]?.action : undefined);
+  const redoAction = computed(() => canRedo.value ? frames.value[cursor.value + 1]?.action : undefined);
   const current = computed(() => value.value);
   const retainedBytes = computed(() => frames.value.reduce((sum, frame) => sum + frameBytes(frame), 0));
   const context = shallowRef<TemplateHistoryContext>();
@@ -59,20 +69,20 @@ export function useTemplateHistory(initial: string, budget = { entries: 100, byt
     next[cursor.value] = current.view ? { ...current, view: { before: current.view.before, after: copyContext(nextContext) } } : withContext(current, nextContext);
     frames.value = next;
   }
-  function record(snapshot: string, nextContext?: TemplateHistoryContext, mergeGroup?: string): boolean {
+  function record(snapshot: string, nextContext?: TemplateHistoryContext, mergeGroup?: string, action?: TemplateHistoryAction): boolean {
     if (value.value === snapshot) return false;
     const next = frames.value.slice(0, cursor.value + 1);
     const now = Date.now();
-    const merge = !!mergeGroup && mergeGroup === group && now - groupTime <= 600 && cursor.value > 0 && !canRedo.value;
+    const merge = !!mergeGroup && mergeGroup === group && now - groupTime <= 600 && cursor.value > 0 && !canRedo.value && next.at(-1)?.action === action;
     if (merge) {
       const previous = next.pop()!;
       const base = groupBase ?? at(cursor.value - 1);
-      const frame = withContext(createHistoryFrame(base, snapshot, next.length % 20 === 0), previous.view?.before ?? nextContext);
+      const frame = withContext(createHistoryFrame(base, snapshot, needsCheckpoint(next)), previous.view?.before ?? nextContext, action);
       if (frame.view && nextContext) frame.view.after = copyContext(nextContext);
       next.push(frame);
     } else {
       groupBase = mergeGroup ? value.value : undefined;
-      next.push(withContext(createHistoryFrame(value.value, snapshot, next.length % 20 === 0), nextContext));
+      next.push(withContext(createHistoryFrame(value.value, snapshot, needsCheckpoint(next)), nextContext, action));
     }
     group = mergeGroup;
     groupTime = now;
@@ -95,12 +105,12 @@ export function useTemplateHistory(initial: string, budget = { entries: 100, byt
     if (!cursor.value || canRedo.value || value.value === snapshot) return false;
     const next = frames.value.slice();
     const previous = next.pop()!;
-    const frame = withContext(createHistoryFrame(at(cursor.value - 1), snapshot, next.length % 20 === 0), previous.view?.before ?? nextContext);
+    const frame = withContext(createHistoryFrame(at(cursor.value - 1), snapshot, needsCheckpoint(next)), previous.view?.before ?? nextContext, previous.action);
     if (frame.view && nextContext) frame.view.after = copyContext(nextContext);
     next.push(frame);
     frames.value = prune(next); cursor.value = frames.value.length - 1; value.value = snapshot;
     endGroup();
     return true;
   }
-  return { canUndo, canRedo, current, context, retainedBytes, reset, record, amend, move, annotate, endGroup };
+  return { canUndo, canRedo, undoAction, redoAction, current, context, retainedBytes, reset, record, amend, move, annotate, endGroup };
 }

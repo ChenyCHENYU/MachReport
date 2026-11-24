@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Worker } from "node:worker_threads";
 import { createReportWorkerExecutor } from "../worker/client";
 import { createReportTaskQueue } from "../server/task-queue";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -65,6 +65,28 @@ describe("真实 Node Worker 适配器", () => {
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(Date.now() - cancelled).toBeLessThan(1000);
     expect((await executor.prepare({ reportIds: ["sales"], params: { plant: "B" } })).stats.rows).toBe(1);
+  });
+  it("真实线程只接收精确范围的共享字体副本，宿主字节不detach", async () => {
+    const bytes = readFileSync(new URL("../../../../examples/minimal/public/fonts/mach-report-demo.otf", import.meta.url));
+    const envelope = new Uint8Array(bytes.byteLength + 16).fill(0xcd);
+    envelope.set(bytes, 7);
+    const font = envelope.subarray(7, 7 + bytes.byteLength);
+    const pdf = { customFontFaces: { regular: font, bold: font, italic: font, boldItalic: font } };
+    const fontWorker = resolve(directory, "shared-font.mjs");
+    await writeFile(fontWorker, `
+      import { parentPort } from 'node:worker_threads';
+      parentPort.on('message', request => {
+        const faces = request.input.pdf.customFontFaces, font = faces.regular;
+        if (new Set(Object.values(faces)).size !== 1 || font.byteOffset !== 0 || font.byteLength !== ${bytes.byteLength} || font.buffer.byteLength !== font.byteLength || font[0] !== 0x4f) throw new Error('Font ownership or face aliases were lost');
+        parentPort.postMessage({ protocol:request.protocol,id:request.id,result:{plan:{schemaVersion:'font-transfer',pages:[]},stats:{rows:0,pages:0,cells:0,durationMs:0},diagnostics:[],revisions:{}} });
+      });
+    `);
+    const result = await createNodeReportExecutor({ filename: fontWorker }).prepare({ reportIds: ["fonts"], pdf });
+    expect(result.plan.schemaVersion).toBe("font-transfer");
+    expect(font.byteLength).toBe(bytes.byteLength);
+    expect(font[0]).toBe(0x4f);
+    expect(envelope[0]).toBe(0xcd);
+    expect(envelope[envelope.length - 1]).toBe(0xcd);
   });
   it("多轮并发运行后所有真实线程已终止，队列资源归零且下一批仍能正常执行", async () => {
     const workers: Worker[] = [];
