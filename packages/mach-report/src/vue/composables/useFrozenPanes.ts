@@ -5,7 +5,7 @@ import { resolveGridLayout } from "../../render/grid-geometry";
 
 interface FrozenHost { root: Ref<HTMLElement | null>; viewport: Ref<HTMLElement | null>; plan: Ref<RenderPlan | null>; zoom: Ref<number>; options(): ReportInteractionOptions }
 interface CellStyle { cell: HTMLElement; css: string }
-interface FrozenComponent { element: HTMLElement; component: PlanComponent; transform: string; zIndex: string; selector: string; cells: Map<HTMLElement, CellStyle>; layout: ReturnType<typeof resolveGridLayout>; table?: HTMLElement; tableCss?: string }
+interface FrozenComponent { element: HTMLElement; component: PlanComponent; transform: string; zIndex: string; selector: string; cells: Map<HTMLElement, CellStyle>; layout: ReturnType<typeof resolveGridLayout>; headerHeightMm: number; table?: HTMLElement; tableCss?: string }
 interface FrozenPage { holder: HTMLElement; content: HTMLElement; overflow: string; index: number; components: FrozenComponent[] }
 const PX_PER_MM = 96 / 25.4;
 
@@ -32,10 +32,13 @@ export function useFrozenPanes(host: FrozenHost) {
     const layout = resolveGridLayout(component.grid!, component.widthMm, component.heightMm);
     const selectors = Array.from({ length: count }, (_, column) => `td[data-mr-column-index="${column}"]`);
     if (headers && !component.table) selectors.push('td[data-mr-row-index="0"]');
-    const item: FrozenComponent = { element, component, transform: element.style.transform, zIndex: element.style.zIndex, selector: selectors.join(","), cells: new Map(), layout };
+    // A standalone grid freezes its first row, not the whole grid. Cache the rendered
+    // band once, including merged anchors that extend through more than one row.
+    const headerHeightMm = component.table ? component.heightMm : layout.cells.reduce((height, cell) => cell.ri === 0 ? Math.max(height, cell.heightMm) : height, layout.rows[0]?.size ?? 0);
+    const item: FrozenComponent = { element, component, transform: element.style.transform, zIndex: element.style.zIndex, selector: selectors.join(","), cells: new Map(), layout, headerHeightMm };
     const header = headers && component.table?.role === "header";
-    if (header) { element.style.transform = "translate3d(0,var(--mrp-freeze-y,0px),0)"; element.style.zIndex = "5"; }
-    else if (count) element.style.zIndex = "1";
+    if (header) { element.style.transform = "translate3d(0,var(--mrp-freeze-y,0px),0)"; element.style.zIndex = "var(--mrp-layer-header-component)"; }
+    else if (count) element.style.zIndex = "var(--mrp-layer-grid-component)";
     const table = element.querySelector<HTMLElement>("table");
     if (count && table) {
       item.table = table; item.tableCss = table.style.cssText;
@@ -67,7 +70,9 @@ export function useFrozenPanes(host: FrozenHost) {
         cell.style.gridRow = `${ri + 1} / span ${cell.getAttribute("rowspan") || 1}`;
       }
       if (row) cell.style.transform = "translate3d(0,var(--mrp-freeze-y,0px),0)";
-      cell.style.zIndex = row || header ? "7" : "6";
+      const layer = row || header ? column ? "corner" : "header" : "column";
+      cell.style.zIndex = `var(--mrp-layer-${layer})`;
+      cell.style.setProperty("--mrp-cell-focus-layer", `var(--mrp-layer-${layer}-focus)`);
       cell.style.setProperty("--mrp-frozen-fill", cell.style.backgroundColor || "transparent");
       cell.classList.add("mrp-cell-frozen");
     });
@@ -122,8 +127,10 @@ export function useFrozenPanes(host: FrozenHost) {
 
       for (const item of page.components) {
         if (item.component.table && item.component.table.role !== "header") continue;
-        const top = item.component.topMm * PX_PER_MM, height = item.component.heightMm * PX_PER_MM;
-        const end = current.pages[page.index]!.pageHeightMm * PX_PER_MM - top - height;
+        const top = item.component.topMm * PX_PER_MM, height = item.headerHeightMm * PX_PER_MM;
+        const pageBottom = current.pages[page.index]!.pageHeightMm;
+        const bottom = item.component.table ? pageBottom : Math.min(pageBottom, item.component.topMm + item.component.heightMm);
+        const end = bottom * PX_PER_MM - top - height;
         const dy = Math.max(0, Math.min((bounds.top - pageBounds.top) / scale - top, end));
         item.element.style.setProperty("--mrp-freeze-y", `${dy}px`);
       }

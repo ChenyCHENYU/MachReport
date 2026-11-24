@@ -256,6 +256,8 @@ fetcher 可选的 `getParamDefs(reportIds)` 方法提供参数元数据，新数
 
 句柄 `state` 为只读响应式对象，字段包括 `loading`、`hasPlan`、`pageCount`、`currentPage`、`exporting`（显示名称或 `null`）、`printing`、`canExport`、`canPrint`、`error`、`pdfFont`，以及 `editing`、`saving`、`importing`、`dirty`。`dirty` 表示本次计划有成功修改，不表示后台是否已保存。`const { state } = report` 保持响应性，在模板或 `computed` 中读字段即可；无需 `.value`。`error` 含 `code`、`message`、可选 `cause`，新操作清空。旧自定义控制器可不提供新增字段和方法，新句柄为缺失状态提供 false 回退。
 
+`getSearchState(): ReportSearchSnapshot` 返回独立只读搜索快照，包含 `query`、`searching`、`matchIndex`、`matchCount` 和 `current`。当前地址保留页、组件、可选行列及目标内的命中序号（均从0开始）。`search-change` 通知状态变化；`locate-complete` 提供 `source: "search" | "cell" | "field"` 和实际已定位地址，搜索另带对应快照。虚拟窗口挂载和定位完成前不提前通知成功；清空与换计划不留下旧当前标记。普通接入无需监听，详见[预览交互](./INTERACTION.md#当前命中与定位完成)。
+
 `checkPdfFont(): Promise<PdfFontCheckResult>` 用于主动诊断 / 重试；取消时拒绝 `AbortError`。字体状态为 `unchecked`、`checking`、`available`、`disabled`、`unverified` 或 `error`，含 `fontUrl` 和可选 `message` / `cause`。组件有有效页面且 PDF 操作显示时自动检查，诊断错误不触发普通 `error` 事件。详细状态语义、轻量检查与部署见 [PDF 字体指南](./PDF.md)。
 
 ### 配置中心

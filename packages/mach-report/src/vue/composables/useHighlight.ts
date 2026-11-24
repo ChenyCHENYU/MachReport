@@ -8,6 +8,7 @@
 import { scanTextMatches } from "./text-matches";
 
 const HIT_CLASS = "mrp-hit";
+const TEXT_CLASS = "mrp-hit-text";
 
 /** Resolve a mounted highlight within its logical component/cell, independent of clipped DOM order. */
 export function findSearchHighlight(holder: Element | null | undefined, target: { componentIndex: number; rowIndex?: number; columnIndex?: number; occurrence: number } | undefined, occurrence: number): HTMLElement | undefined {
@@ -26,6 +27,12 @@ export function clearHighlights(root: HTMLElement): void {
     while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
     mark.remove();
     parent.normalize();
+  });
+  root.querySelectorAll(`span.${TEXT_CLASS}`).forEach(wrapper => {
+    const parent = wrapper.parentNode;
+    if (!parent) return;
+    while (wrapper.firstChild) parent.insertBefore(wrapper.firstChild, wrapper);
+    wrapper.remove(); parent.normalize();
   });
 }
 
@@ -65,7 +72,13 @@ export function highlightTextNodes(root: HTMLElement, query: string): number {
       cursor = end;
     });
     if (cursor < text.length) frag.appendChild(document.createTextNode(text.slice(cursor)));
-    parent.replaceChild(frag, node);
+    // A plain cell's payload is a column flex container. Keep the original single
+    // text item: otherwise each mark becomes a separate flex row and changes layout.
+    if (parent.classList.contains("mr-cell-content")) {
+      const wrapper = node.ownerDocument.createElement("span"); wrapper.className = TEXT_CLASS;
+      wrapper.style.cssText = "all:unset;display:block";
+      wrapper.append(frag); parent.replaceChild(wrapper, node);
+    } else parent.replaceChild(frag, node);
   }
   return count;
 }

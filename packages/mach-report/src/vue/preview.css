@@ -16,6 +16,18 @@
   --mrp-warning-fg: #92400e;
   --mrp-success-fg: #047857;
   --mrp-color-scheme: light;
+  /* One paint order for ordinary focus, frozen panes, headers and their intersection.
+     A focused cell may rise inside its own pane, never above the next pane. */
+  --mrp-layer-grid-component: 1;
+  --mrp-layer-header-component: 2;
+  --mrp-layer-cell-focus: 1;
+  --mrp-layer-column: 2;
+  --mrp-layer-column-focus: 3;
+  --mrp-layer-header: 4;
+  --mrp-layer-header-focus: 5;
+  --mrp-layer-corner: 6;
+  --mrp-layer-corner-focus: 7;
+  --mrp-cell-focus-layer: var(--mrp-layer-cell-focus);
 
   position: relative;
   display: flex;
@@ -68,7 +80,7 @@
 .mrp-cell-access-message { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mrp-cell-access.is-editable { color: var(--mrp-btn-active-bg); border-color: color-mix(in srgb,var(--mrp-btn-active-bg) 25%,transparent); background: color-mix(in srgb,var(--mrp-btn-active-bg) 6%,transparent); }
 .mrp-body :deep(.mrp-cell-selected) { background-image: linear-gradient(#2563eb12, #2563eb12); }
-.mrp-body :deep(.mrp-cell-focus) { outline: 2px solid #2563eb; outline-offset: -2px; z-index: 8 !important; }
+.mrp-body :deep(.mrp-cell-focus) { outline: 2px solid #2563eb; outline-offset: -2px; z-index: var(--mrp-cell-focus-layer,var(--mrp-layer-cell-focus)) !important; }
 .mrp-body :deep(.mrp-cell-modified)::after { content: ""; position: absolute; right: 0; top: 0; border-top: 6px solid #d58916; border-left: 6px solid transparent; }
 /* Cells carry inline all:unset. A separate opaque backing preserves their tint, selection,
    and content while preventing scrolling text from shining through transparent cells. */
@@ -99,6 +111,7 @@
   padding: 0 1px;
   scroll-margin: 8px;
 }
+.mrp-page-holder :deep(mark.mrp-hit-current) { background: #c6e1ff; color: #173b67; outline: 1px solid #2563eb; outline-offset: -1px; }
 /* 缩略图侧栏 */
 .mrp-thumbs {
   width: 140px;

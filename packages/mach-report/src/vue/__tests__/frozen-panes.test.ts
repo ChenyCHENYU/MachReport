@@ -17,8 +17,9 @@ function fixture() {
   const pageBox = vi.spyOn(holder, "getBoundingClientRect").mockReturnValue(box(-200, -70));
   const options = { frozenColumns: 1, freezeHeaders: true };
   const planRef = shallowRef<RenderPlan | null>(plan);
-  const frozen = scope.run(() => useFrozenPanes({ root: shallowRef(root), viewport: shallowRef(root), plan: planRef, zoom: shallowRef(1), options: () => options }))!;
-  return { root, holder, pageBox, options, planRef, frozen, original, scope };
+  const zoom = shallowRef(1);
+  const frozen = scope.run(() => useFrozenPanes({ root: shallowRef(root), viewport: shallowRef(root), plan: planRef, zoom, options: () => options }))!;
+  return { root, holder, pageBox, options, planRef, zoom, frozen, original, scope };
 }
 it("keeps original cells/identities and updates one page offset without per-row layout reads or cell resets", () => {
   const f = fixture(); f.frozen.refresh();
@@ -68,4 +69,77 @@ it("decorates newly windowed frozen cells synchronously without another per-page
   expect(cell?.style.position).toBe("sticky"); expect(cell?.classList.contains("mrp-cell-frozen")).toBe(true);
   expect(f.pageBox).not.toHaveBeenCalled(); expect(f.root.querySelectorAll("td").length).toBeLessThan(250);
   f.scope.stop(); expect(f.root.querySelectorAll(".mrp-cell-frozen")).toHaveLength(0);
+});
+
+it("keeps focused cells in their own pane and removes focus-layer overrides when freezing is disabled", () => {
+  const f = fixture();
+  const corner = f.root.querySelector<HTMLElement>('[data-mr-component-index="0"] td[data-mr-column-index="0"]')!;
+  const body = f.root.querySelector<HTMLElement>('[data-mr-component-index="1"] td[data-mr-column-index="0"]')!;
+  const plain = f.root.querySelector<HTMLElement>('[data-mr-component-index="1"] td[data-mr-column-index="1"]')!;
+  const before = [corner, body, plain].map(cell => cell.style.cssText);
+  // Freezing must preserve the focused real cell rather than replace it with a cloned overlay.
+  body.classList.add("mrp-cell-focus");
+  f.frozen.refresh();
+  expect(corner.style.zIndex).toBe("var(--mrp-layer-corner)");
+  expect(corner.style.getPropertyValue("--mrp-cell-focus-layer")).toBe("var(--mrp-layer-corner-focus)");
+  expect(body.style.zIndex).toBe("var(--mrp-layer-column)");
+  expect(body.style.getPropertyValue("--mrp-cell-focus-layer")).toBe("var(--mrp-layer-column-focus)");
+  expect(plain.style.getPropertyValue("--mrp-cell-focus-layer")).toBe("");
+  f.options.frozenColumns = 0; f.options.freezeHeaders = false; f.frozen.refresh();
+  expect([corner, body, plain].map(cell => cell.style.cssText)).toEqual(before);
+  expect(body.classList.contains("mrp-cell-focus")).toBe(true);
+  expect(JSON.stringify(f.planRef.value)).toBe(f.original);
+  f.scope.stop();
+});
+
+it("separates a standalone grid's header, identity column and corner focus layers", () => {
+  const f = fixture();
+  const input: RenderPlan = { schemaVersion: "grid-layers", pages: [{ pageWidthMm: 100, pageHeightMm: 100, components: [{
+    kind: "rect", leftMm: 0, topMm: 0, widthMm: 100, heightMm: 30,
+    grid: { colWidthsMm: [30, 70], cells: [[{ text: "编号" }, { text: "名称" }], [{ text: "001" }, { text: "真实内容" }]] }
+  }] }] };
+  f.planRef.value = input; f.holder.replaceChildren(renderPage(input.pages[0]!, 96, {}, document)); f.frozen.refresh();
+  const layers = Array.from(f.holder.querySelectorAll<HTMLElement>("td"), cell => [cell.style.zIndex, cell.style.getPropertyValue("--mrp-cell-focus-layer")]);
+  expect(layers).toEqual([
+    ["var(--mrp-layer-corner)", "var(--mrp-layer-corner-focus)"],
+    ["var(--mrp-layer-header)", "var(--mrp-layer-header-focus)"],
+    ["var(--mrp-layer-column)", "var(--mrp-layer-column-focus)"],
+    ["", ""]
+  ]);
+  f.scope.stop();
+  expect(f.holder.querySelectorAll(".mrp-cell-frozen")).toHaveLength(0);
+  expect(Array.from(f.holder.querySelectorAll<HTMLElement>("td"), cell => cell.style.getPropertyValue("--mrp-cell-focus-layer"))).toEqual(["", "", "", ""]);
+});
+
+it.each([1, 1.5])("pins only the standalone header band at zoom %s until its grid ends", zoom => {
+  const f = fixture(), px = 96 / 25.4;
+  const input: RenderPlan = { schemaVersion: "header-band", pages: [{ pageWidthMm: 120, pageHeightMm: 240, components: [{
+    kind: "rect", leftMm: 10, topMm: 10, widthMm: 100, heightMm: 200,
+    grid: { colWidthsMm: [50, 50], rowHeightsMm: Array(20).fill(10), cells: Array.from({ length: 20 }, (_, row) => [{ text: String(row) }, { text: "value" }]) }
+  }] }] };
+  f.planRef.value = input; f.zoom.value = zoom; f.holder.replaceChildren(renderPage(input.pages[0]!, 96, {}, document));
+  const component = f.holder.querySelector<HTMLElement>("[data-mr-component-index]")!;
+  // Scrolling 150 mm past the component's top used to clamp to the page's final
+  // 30 mm because the entire 200 mm grid was mistaken for the frozen band.
+  f.pageBox.mockReturnValue(box(0, -160 * px * zoom)); f.frozen.refresh();
+  expect(parseFloat(component.style.getPropertyValue("--mrp-freeze-y"))).toBeCloseTo(150 * px);
+  f.pageBox.mockReturnValue(box(0, -1000 * px * zoom)); f.frozen.refresh();
+  expect(parseFloat(component.style.getPropertyValue("--mrp-freeze-y"))).toBeCloseTo(190 * px);
+  expect(component.style.transform).toBe(""); // Only the header cells move.
+  expect(f.holder.querySelector<HTMLElement>('td[data-mr-row-index="0"]')!.style.transform).toContain("--mrp-freeze-y");
+  expect(f.holder.querySelector<HTMLElement>('td[data-mr-row-index="1"]')!.style.transform).toBe("");
+  f.scope.stop();
+});
+
+it("uses the full rendered height of a first-row merged header when clamping at the grid bottom", () => {
+  const f = fixture(), px = 96 / 25.4;
+  const input: RenderPlan = { schemaVersion: "merged-header-band", pages: [{ pageWidthMm: 120, pageHeightMm: 240, components: [{
+    kind: "rect", leftMm: 10, topMm: 10, widthMm: 100, heightMm: 60,
+    grid: { colWidthsMm: [50, 50], rowHeightsMm: [10, 20, 30], cells: [[{ text: "Merged", rowSpan: 2 }, { text: "Header" }], [{ text: "Body" }], [{ text: "Last" }, { text: "Row" }]] }
+  }] }] };
+  f.planRef.value = input; f.holder.replaceChildren(renderPage(input.pages[0]!, 96, {}, document));
+  f.pageBox.mockReturnValue(box(0, -500 * px)); f.frozen.refresh();
+  const component = f.holder.querySelector<HTMLElement>("[data-mr-component-index]")!;
+  expect(parseFloat(component.style.getPropertyValue("--mrp-freeze-y"))).toBeCloseTo(30 * px);
+  f.scope.stop();
 });

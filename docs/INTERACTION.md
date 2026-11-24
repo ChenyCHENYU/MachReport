@@ -70,6 +70,36 @@ const success = await report.pasteSelection("12\t00123\r\n0\t00124");
 
 坐标 API 从 0 开始，页码导航从 1 开始。字段定位也可在预览的输入框内直接输入 `field`；需要指定业务行时调用 `focusField`。只操作已加载计划，未找到目标返回 `false`。`getSelection()` 返回独立快照，不修改预览状态。
 
+## 当前命中与定位完成
+
+默认搜索使用浅色标记全部已挂载的匹配，只为当前一处添加 `mrp-hit-current` 和 `aria-current="true"`。同一单元格中的重复文字以 `occurrence` 区分，离屏命中先通过逻辑地址挂载；无需宿主遍历可见标记猜测当前项。冻结列、冻结表头、交叉位置和焦点统一按包内层级呈现，普通焦点不会盖过固定区，打印与导出不携带这些装饰。
+
+```vue
+<ReportPreview
+  :ref="report.ref"
+  report-id="production"
+  @search-change="onSearchChange"
+  @locate-complete="onLocated"
+/>
+```
+
+```ts
+import { useMachReport, type ReportSearchSnapshot, type ReportLocateEvent } from "@agile-team/mach-report/vue";
+
+const report = useMachReport();
+function onSearchChange(snapshot: ReportSearchSnapshot) {
+  // query / searching / matchIndex / matchCount / current；current 可能为 null。
+}
+function onLocated(event: ReportLocateEvent) {
+  // source: search / cell / field；address 为已定位的逻辑目标。
+}
+const snapshot = report.getSearchState();
+```
+
+`current` 包含从0开始的 `pageIndex`、`componentIndex`、可选的 `rowIndex` / `columnIndex`，以及当前目标内从0开始的 `occurrence`。独立文本组件没有行列地址；网格使用真实合并锚点。`matchIndex` 同样从0开始，界面计数则显示1开始的序号；无命中时 `matchCount=0`、`current=null`。
+
+`search-change` 同步搜索输入、扫描、切换结果、清空及计划重置的状态，地址尚未解析时 `current=null`。`getSearchState()` 与事件返回独立快照；修改快照不会影响包内搜索。`locate-complete` 只在目标已实际挂载并完成定位后发出；字段不存在、定位失败、被后续操作取代或换计划时，不发送旧成功回执。搜索定位携带相应 `search` 快照，键盘单元格定位与字段目录定位通过 `source` 区分；一般页面不需要订阅这些可选事件。
+
 ## 可选的只读选区计算
 
 普通接入只需一个开关，不必开启 `editable`，也不用额外注册组件或计算回调：

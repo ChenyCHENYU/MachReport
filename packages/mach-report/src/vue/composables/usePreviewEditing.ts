@@ -21,6 +21,7 @@ export function usePreviewEditing(host: {
   guard: { enabled(): boolean; reportIds(): readonly string[]; hook(): ReportBeforeDiscard | undefined; error(cause: unknown): void };
   gotoPage(page: number): void;
   ensureVisible?(address: ReportCellAddress): void;
+  located?(address: ReportCellAddress, source: "cell" | "field"): void;
   changed(edit: ReportCellEdit): void;
   failed(message: string, cause: unknown): void;
 }): { editing: ReturnType<typeof useCellEditing>; cells: ReturnType<typeof useCellSelection>; cellStatus: ReturnType<typeof useCellEditingStatus>; discard: ReturnType<typeof useDiscardGuard>; confirmDiscard(reason?: ReportDiscardReason): Promise<boolean> } {
@@ -59,7 +60,7 @@ export function usePreviewEditing(host: {
     publicationIndex,
     busy: () => host.busy() || editing.saving.value || discard.pending.value,
     differences: () => editing.differences.value,
-    gotoPage: host.gotoPage, ensureVisible: host.ensureVisible, edit: editing.editCell, apply: editing.apply, undo: editing.undo, redo: editing.redo,
+    gotoPage: host.gotoPage, ensureVisible: host.ensureVisible, located: host.located, edit: editing.editCell, apply: editing.apply, undo: editing.undo, redo: editing.redo,
     error: cause => host.failed(errorMessage(cause), cause)
   });
   const discard = useDiscardGuard({

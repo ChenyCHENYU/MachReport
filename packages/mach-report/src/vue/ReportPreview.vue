@@ -31,7 +31,9 @@ import { usePageWindow } from "./composables/usePageWindow";
 import { usePageRendering } from "./composables/usePageRendering";
 import { useZoom } from "./composables/useZoom";
 import { usePreviewOutput } from "./composables/usePreviewOutput";
-import { clearHighlights, findSearchHighlight, highlightTextNodes } from "./composables/useHighlight";
+import { clearHighlights, highlightTextNodes } from "./composables/useHighlight";
+import { useSearchLocation } from "./composables/useSearchLocation";
+import type { ReportLocateEvent, ReportSearchSnapshot } from "./search";
 import {
   useDebugPanel,
   useReportSearch,
@@ -165,6 +167,8 @@ const emit = defineEmits<{
   (e: "cell-edit", edit: ReportCellEdit): void;
   (e: "template-import", result: ExcelImportResult): void;
   (e: "preferences-change", preferences: Readonly<ReportPreviewPreferences>): void;
+  (e: "search-change", snapshot: ReportSearchSnapshot): void;
+  (e: "locate-complete", event: ReportLocateEvent): void;
 }>();
 
 const errorMessage = ref("");
@@ -336,6 +340,7 @@ const { editing, cells, cellStatus, discard, confirmDiscard } = usePreviewEditin
   selectionEnabled: () => !!effectiveEditable.value || calculationsEnabled.value || !!effectiveDataComparison.value || !!(props.drill ?? resolved.value.drill),
   busy: () => interactionBlocked.value || importing.value || exporting.value !== null || printing.value,
   messages: () => resolvedMessages.value, gotoPage, ensureVisible: address => pageRendering.reveal(address),
+  located: (address, source) => emit("locate-complete", Object.freeze({ source, address: Object.freeze({ ...address }) })),
   guard: {
     reportIds: () => loadedContext.value?.reportIds ?? reportIds.value,
     hook: () => props.beforeDiscard ?? resolved.value.beforeDiscard,
@@ -517,6 +522,7 @@ const controller: MachReportController = {
   undo: editing.undo, redo: editing.redo, restoreChanges: editing.restore,
   getDifferences: () => cloneReportSnapshot(editing.differences.value),
   getSelection: () => cells.selection.value ? cloneReportSnapshot(cells.selection.value) : null,
+  getSearchState: () => searchLocation.getState(),
   focusCell: cells.focusCell, focusField: cells.focusField,
   copySelection: cells.copySelection, pasteSelection: cells.pasteSelection,
   get state() { return state.value; }
@@ -542,6 +548,7 @@ const search = useReportSearch({
   highlight: highlightTextNodes,
   clearHighlights
 });
+const searchLocation = useSearchLocation({ search, changed: snapshot => emit("search-change", snapshot), located: event => emit("locate-complete", event) });
 watch(() => toolState.value.search, (enabled) => {
   if (!enabled) { search.reset(); search.visible.value = false; }
 });
@@ -612,26 +619,29 @@ let lastFocusedMatch = "";
 function revealSearchMatch(force = false): void {
   const activeMatch = search.activeMatch.value;
   if (!activeMatch) return;
-  const matchKey = `${search.query.value}:${search.matchIndex.value}:${activeMatch.pageIndex}`;
+  const matchKey = `${search.query.value}:${search.matchIndex.value}:${activeMatch.pageIndex}:${search.navigationVersion.value}:${zoom.value}`;
   if (!force && matchKey === lastFocusedMatch) return;
   const holder = containerRef.value?.querySelector(`[data-page="${activeMatch.pageIndex + 1}"]`);
   const target = activeMatch.target;
   const address = target?.rowIndex !== undefined && target.columnIndex !== undefined
     ? { pageIndex: activeMatch.pageIndex, componentIndex: target.componentIndex, rowIndex: target.rowIndex, columnIndex: target.columnIndex } : undefined;
+  frozenPanes.refresh();
   const revealed = address ? pageRendering.reveal(address) : false;
-  const mark = findSearchHighlight(holder, target, activeMatch.occurrence);
+  const mark = holder && searchLocation.mark(holder as HTMLElement, activeMatch.pageIndex);
   if (mark) {
-    if (!revealed) mark.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (!revealed && !pageRendering.revealHighlight(activeMatch.pageIndex, mark)) mark.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    frozenPanes.refresh();
     lastFocusedMatch = matchKey;
+    searchLocation.complete(mark);
   }
 }
 const pageRendering = usePageRendering({
   plan, root: containerRef, viewport: viewportRef, pages: () => visiblePages.value,
   frozen: () => effectiveInteraction.value,
   priority: () => search.activeMatch.value?.pageIndex ?? currentPage.value - 1,
-  focusToken: () => search.activeMatch.value, editorToken: () => editing.active.value,
+  focusToken: () => [search.activeMatch.value, search.navigationVersion.value], editorToken: () => editing.active.value,
   query: () => search.query.value, zoom: () => zoom.value, loading: () => resolvedMessages.value.loading,
-  clear: search.clear, highlight: search.apply,
+  clear: search.clear, highlight: (element, pageIndex) => { search.apply(element); searchLocation.mark(element, pageIndex); },
   mounted: (holder) => { cells.refresh(holder); frozenPanes.mounted(holder); },
   ready: () => { if (!search.activeMatch.value) lastFocusedMatch = ""; revealSearchMatch(); },
   error: (cause) => { errorMessage.value = cause instanceof Error ? cause.message : String(cause); reportError(errorMessage.value, "render", cause); }

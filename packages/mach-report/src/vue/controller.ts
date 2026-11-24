@@ -7,6 +7,7 @@ import type { ReportDiscardReason, ReportPreviewTask, ReportPreviewDiagnostic } 
 import type { RenderPlan, ReportCellEdit, ReportCellAddress, OutputFormat, DiagnosticSummary } from "@agile-team/mach-report";
 import type { ExcelImportOptions, ExcelImportResult } from "../xlsx/import-types";
 import type { ReportCellSelection, ReportFieldTarget } from "./composables/useCellSelection";
+import { emptyReportSearchSnapshot, type ReportSearchSnapshot } from "./search";
 
 export interface MachReportStateError {
   message: string;
@@ -81,6 +82,8 @@ export interface MachReportController {
   redo?(): Promise<boolean>;
   restoreChanges?(): Promise<boolean>;
   getSelection?(): ReportCellSelection | null;
+  /** Current search hit, without DOM inspection or a second host-side search state. */
+  getSearchState?(): ReportSearchSnapshot;
   focusCell?(address: ReportCellAddress, extend?: boolean): Promise<boolean>;
   focusField?(target: ReportFieldTarget): Promise<boolean>;
   copySelection?(): string;
@@ -106,6 +109,7 @@ export interface MachReportHandle extends MachReportController {
   redo(): Promise<boolean>;
   restoreChanges(): Promise<boolean>;
   getSelection(): ReportCellSelection | null;
+  getSearchState(): ReportSearchSnapshot;
   focusCell(address: ReportCellAddress, extend?: boolean): Promise<boolean>;
   focusField(target: ReportFieldTarget): Promise<boolean>;
   copySelection(): string;
@@ -201,6 +205,7 @@ export function useMachReport(): MachReportHandle {
     redo: async () => await getController().redo?.() ?? false,
     restoreChanges: async () => await getController().restoreChanges?.() ?? false,
     getSelection: () => getController().getSelection?.() ?? null,
+    getSearchState: () => getController().getSearchState?.() ?? emptyReportSearchSnapshot(),
     focusCell: async (address, extend) => await getController().focusCell?.(address, extend) ?? false,
     focusField: async (target) => await getController().focusField?.(target) ?? false,
     copySelection: () => getController().copySelection?.() ?? "",

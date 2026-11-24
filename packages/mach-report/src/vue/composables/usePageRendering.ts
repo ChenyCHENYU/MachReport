@@ -17,7 +17,7 @@ interface PageRenderingHost {
   zoom(): number;
   loading(): string;
   clear(element: HTMLElement): void;
-  highlight(element: HTMLElement): void;
+  highlight(element: HTMLElement, pageIndex: number): void;
   mounted(holder: HTMLElement): void;
   ready(): void;
   error(cause: unknown): void;
@@ -65,7 +65,7 @@ export function usePageRendering(host: PageRenderingHost) {
     if (previous.windowed !== shouldWindow(entry.page) && !editing) return false;
     updateViewport(entry.holder, previous);
     if (previous.query !== host.query() && !editing) {
-      host.clear(previous.element); host.highlight(previous.element); previous.query = host.query();
+      host.clear(previous.element); host.highlight(previous.element, entry.index); previous.query = host.query();
     }
     return true;
   }
@@ -75,7 +75,7 @@ export function usePageRendering(host: PageRenderingHost) {
       const windowed = shouldWindow(entry.page);
       const viewport = windowed ? createPageViewportRenderer(entry.page, 96, {}, entry.holder.ownerDocument) : undefined;
       const element = viewport?.element ?? renderPage(entry.page, 96, {}, entry.holder.ownerDocument);
-      host.highlight(element);
+      host.highlight(element, entry.index);
       if (!active(entry, version, plan, root)) return;
       entry.holder.replaceChildren(element);
       entry.holder.removeAttribute("aria-busy");
@@ -143,7 +143,7 @@ export function usePageRendering(host: PageRenderingHost) {
     const retained = focused && owner && holder.contains(focused) ? { componentIndex: Number(owner.dataset.mrComponentIndex), rowIndex: Number(focused.dataset.mrRowIndex), columnIndex: Number(focused.dataset.mrColumnIndex) } : undefined;
     if (state.viewport.update({ leftMm: (bounds.left - pageBounds.left) / scale, topMm: (bounds.top - pageBounds.top) / scale,
       widthMm: viewport.clientWidth / scale, heightMm: viewport.clientHeight / scale }, retained, host.frozen?.())) {
-      host.highlight(state.element);
+      host.highlight(state.element, Number(holder.dataset.page) - 1);
       host.mounted(holder);
       return true;
     }
@@ -165,22 +165,50 @@ export function usePageRendering(host: PageRenderingHost) {
       for (const entry of entries) updateViewport(entry.holder, entry.state, entry.measurement);
     });
   }
-  function scrollCell(viewport: HTMLElement, holder: HTMLElement, component: PlanPage["components"][number], layout: GridLayout, box: GridCellBox): void {
+  function headerInset(page: PlanPage, component: PlanPage["components"][number], layout: GridLayout): number {
+    if (!host.frozen?.().freezeHeaders) return 0;
+    if (!component.table) return layout.cells.reduce((height, cell) => cell.ri === 0 ? Math.max(height, cell.heightMm) : height, 0);
+    return page.components.reduce((height, item) => item.table?.id === component.table!.id && item.table.role === "header" ? Math.max(height, item.heightMm) : height, 0);
+  }
+  function columnBoundary(holder: HTMLElement, componentIndex: number, count: number, fallback: number, high: number): number {
+    const element = holder.querySelector<HTMLElement>(`[data-mr-component-index="${componentIndex}"]`);
+    let right = fallback;
+    // At most twenty reads per explicit location. Respect a host's paper-margin placement too.
+    for (let column = 0; column < count; column++) {
+      const cell = element?.querySelector<HTMLElement>(`.mrp-cell-frozen[data-mr-column-index="${column}"]`);
+      const edge = cell?.getBoundingClientRect().right;
+      if (edge !== undefined && edge <= high) right = Math.max(right, edge);
+    }
+    return right;
+  }
+  function headerBoundary(holder: HTMLElement, page: PlanPage, component: PlanPage["components"][number], fallback: number, high: number): number {
+    if (!host.frozen?.().freezeHeaders) return fallback;
+    let bottom = fallback;
+    page.components.forEach((item, index) => {
+      if (component.table ? item.table?.id !== component.table.id || item.table.role !== "header" : item !== component) return;
+      const element = holder.querySelector<HTMLElement>(`[data-mr-component-index="${index}"]`);
+      const header = item.table ? element : element?.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-row-index="0"]');
+      const edge = header?.getBoundingClientRect().bottom;
+      if (edge !== undefined && edge <= high) bottom = Math.max(bottom, edge);
+    });
+    return bottom;
+  }
+  function scrollCell(viewport: HTMLElement, holder: HTMLElement, page: PlanPage, component: PlanPage["components"][number], layout: GridLayout, box: GridCellBox): void {
     const bounds = viewport.getBoundingClientRect(), origin = holder.getBoundingClientRect(), scale = PX_PER_MM * host.zoom();
     const left = origin.left + (component.leftMm + box.xMm) * scale, top = origin.top + (component.topMm + box.yMm) * scale;
     const frozen = host.frozen?.(), count = Math.max(0, Math.min(20, Math.floor(frozen?.frozenColumns ?? 0))) || 0;
     const inset = layout.columns.slice(0, count).reduce((total, column) => total + column.size, 0) * scale;
-    if (box.ci >= count) viewport.scrollLeft += scrollDelta(left, left + box.widthMm * scale, bounds.left + inset, bounds.left + viewport.clientWidth);
+    if (box.ci >= count) viewport.scrollLeft += scrollDelta(left, left + box.widthMm * scale, columnBoundary(holder, page.components.indexOf(component), count, bounds.left + inset, bounds.left + viewport.clientWidth), bounds.left + viewport.clientWidth);
     const pinnedHeader = frozen?.freezeHeaders && (component.table?.role === "header" || !component.table && box.ri === 0);
-    if (!pinnedHeader) viewport.scrollTop += scrollDelta(top, top + box.heightMm * scale, bounds.top, bounds.top + viewport.clientHeight);
+    if (!pinnedHeader) viewport.scrollTop += scrollDelta(top, top + box.heightMm * scale, headerBoundary(holder, page, component, bounds.top + headerInset(page, component, layout) * scale, bounds.top + viewport.clientHeight), bounds.top + viewport.clientHeight);
   }
   function reveal(address: ReportCellAddress): boolean {
     const viewport = host.viewport?.value, page = host.plan.value?.pages[address.pageIndex];
     const holder = host.root.value?.querySelector<HTMLElement>(`[data-page="${address.pageIndex + 1}"]`);
     const component = page?.components[address.componentIndex];
-    if (!viewport || !holder || !component?.grid) return false;
+    if (!viewport?.clientWidth || !viewport.clientHeight || !holder || !component?.grid) return false;
     const state = mounted.get(holder);
-    if (!state?.viewport) return false;
+    if (!state) return false;
     const layouts: NonNullable<MountedPage["layouts"]> = state.layouts ??= new Map();
     let geometry = layouts.get(address.componentIndex);
     if (!geometry) {
@@ -190,7 +218,7 @@ export function usePageRendering(host: PageRenderingHost) {
     }
     const box = geometry.cells.get(`${address.rowIndex}:${address.columnIndex}`);
     if (!box) return false;
-    scrollCell(viewport, holder, component, geometry.layout, box);
+    scrollCell(viewport, holder, page!, component, geometry.layout, box);
     updateViewport(holder, state);
     return true;
   }
@@ -198,6 +226,23 @@ export function usePageRendering(host: PageRenderingHost) {
     if (start < low + 8) return start - low - 8;
     return end > high - 8 ? Math.min(start - low - 8, end - high + 8) : 0;
   }
+  function revealHighlight(pageIndex: number, mark: HTMLElement): boolean {
+    const viewport = host.viewport?.value, page = host.plan.value?.pages[pageIndex];
+    const holder = host.root.value?.querySelector<HTMLElement>(`[data-page="${pageIndex + 1}"]`);
+    if (!viewport?.clientWidth || !viewport.clientHeight || !page || !holder?.contains(mark)) return false;
+    const bounds = viewport.getBoundingClientRect(), target = mark.getBoundingClientRect();
+    let top = bounds.top;
+    if (host.frozen?.().freezeHeaders) page.components.forEach((component, index) => {
+      if (!component.grid || component.table && component.table.role !== "header") return;
+      const element = holder.querySelector<HTMLElement>(`[data-mr-component-index="${index}"]`);
+      const header = component.table ? element : element?.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-row-index="0"]');
+      const rect = header?.getBoundingClientRect(), band = element?.getBoundingClientRect();
+      if (rect && band && rect.top <= bounds.top + 1 && rect.bottom <= bounds.bottom && band.left < target.right && band.right > target.left) top = Math.max(top, rect.bottom);
+    });
+    viewport.scrollLeft += scrollDelta(target.left, target.right, bounds.left, bounds.left + viewport.clientWidth);
+    viewport.scrollTop += scrollDelta(target.top, target.bottom, top, bounds.top + viewport.clientHeight);
+    return true;
+  }
   onScopeDispose(() => { disposed = true; preferred = undefined; cancel(); if (viewportFrame) cancelAnimationFrame(viewportFrame); });
-  return { prioritize, cancel, refreshViewport, reveal };
+  return { prioritize, cancel, refreshViewport, reveal, revealHighlight };
 }

@@ -22,6 +22,7 @@ export * from "./config";
 export * from "./pdf-exporter";
 export * from "./errors";
 export * from "./controller";
+export type { ReportLocateAddress, ReportSearchAddress, ReportSearchSnapshot, ReportLocateEvent } from "./search";
 export * from "./editing";
 export * from "./provider-editing";
 export * from "./tools";

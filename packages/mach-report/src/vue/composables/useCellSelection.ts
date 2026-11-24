@@ -1,4 +1,4 @@
-import { nextTick, shallowRef, watch, type Ref } from "vue";
+import { getCurrentScope, nextTick, onScopeDispose, shallowRef, watch, type Ref } from "vue";
 import { formatReportClipboard, parseReportClipboard, ReportCellEditError, type PlanComponent, type RenderPlan, type ReportCellAddress, type ReportCellEdit, type ReportCellInput } from "@agile-team/mach-report";
 import { reportCellAddress } from "./useCellEditing";
 import { selectionAddressResolver, selectionCoordinate } from "./selection-grid";
@@ -18,6 +18,7 @@ interface SelectionHost {
   differences(): readonly ReportCellEdit[];
   gotoPage(page: number): void;
   ensureVisible?(address: ReportCellAddress): void;
+  located?(address: ReportCellAddress, source: "cell" | "field"): void;
   edit(cell: HTMLElement): Promise<void>;
   apply(inputs: readonly ReportCellInput[]): Promise<boolean>;
   undo(): Promise<boolean>;
@@ -75,6 +76,8 @@ function paintCell(cell: HTMLElement, state: CellPaint, role: string, selected: 
 
 /** Delegated selection: one state and event handler, no Vue instance/listener per cell. */
 export function useCellSelection(host: SelectionHost) {
+  let focusGeneration = 0, disposed = false;
+  if (getCurrentScope()) onScopeDispose(() => { disposed = true; focusGeneration++; });
   const canEdit = () => host.editable?.() ?? host.enabled();
   const selection = shallowRef<ReportCellSelection | null>(null);
   const tableAddresses = new WeakMap<HTMLTableElement, TableAddress>();
@@ -94,6 +97,7 @@ export function useCellSelection(host: SelectionHost) {
     return { address: context.address, source: context.source, table: context.table, value: context.value, previousValue: context.value, text: context.cell.text ?? "", previousText: context.cell.text ?? "" };
   }
   watch(host.plan, (next, previous) => {
+    focusGeneration++;
     previousDifferences = null; previousPlan = null; modifiedKeys.clear();
     const current = selection.value;
     if (!current) { indexedPlan = null; publication = undefined; return; }
@@ -148,25 +152,35 @@ export function useCellSelection(host: SelectionHost) {
       paintCell(cell, state, role, insideBounds(state, coordinates, bounds), bounds?.focusKey === state.key, modifiedKeys.size > 0 && modifiedKeys.has(state.key));
     }
   }
-  async function focusCell(address: ReportCellAddress, extend = false): Promise<boolean> {
-    if (!host.plan.value || !index(host.plan.value).cellAt(address)) return false;
+  function currentFocus(intent: number, plan: RenderPlan, root: HTMLElement | null): boolean {
+    return !disposed && intent === focusGeneration && host.plan.value === plan && host.root.value === root;
+  }
+  async function locateCell(address: ReportCellAddress, extend: boolean, source: "cell" | "field"): Promise<boolean> {
+    const plan = host.plan.value, root = host.root.value, intent = ++focusGeneration;
+    if (disposed || !plan || !index(plan).cellAt(address)) return false;
     const old = selection.value;
-    const canExtend = extend && old && selectionCoordinate(host.plan.value, old.anchor).grid === selectionCoordinate(host.plan.value, address, old.anchor).grid;
+    const canExtend = extend && old && selectionCoordinate(plan, old.anchor).grid === selectionCoordinate(plan, address, old.anchor).grid;
     selection.value = { anchor: canExtend ? old.anchor : { ...address }, focus: { ...address } };
     if (!host.root.value?.querySelector(selector(address))) host.gotoPage(address.pageIndex + 1);
     await nextTick();
+    if (!currentFocus(intent, plan, root)) return false;
     host.ensureVisible?.(address);
+    if (!currentFocus(intent, plan, root)) return false;
     refresh();
     const cell = host.root.value?.querySelector<HTMLElement>(selector(address));
     cell?.focus({ preventScroll: true }); cell?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (!currentFocus(intent, plan, root)) return false;
+    if (cell) host.located?.({ ...address }, source);
     return !!cell;
   }
+  function focusCell(address: ReportCellAddress, extend = false): Promise<boolean> { return locateCell(address, extend, "cell"); }
   function onClick(event: MouseEvent): void {
     const target = event.target;
     if (!(target instanceof Element) || target.closest("textarea,input,button,select")) return;
     const cell = target.closest<HTMLElement>("td[data-mr-row-index]");
     const address = cell && reportCellAddress(cell);
     if (!address || host.busy() || !host.plan.value || !index(host.plan.value).cellAt(address)) return;
+    focusGeneration++;
     const old = selection.value;
     const canExtend = event.shiftKey && old && selectionCoordinate(host.plan.value, old.anchor).grid === selectionCoordinate(host.plan.value, address, old.anchor).grid;
     selection.value = { anchor: canExtend ? old.anchor : { ...address }, focus: { ...address } };
@@ -306,11 +320,12 @@ export function useCellSelection(host: SelectionHost) {
     if (text) { event.preventDefault(); void pasteSelection(text); }
   }
   async function focusField(target: ReportFieldTarget): Promise<boolean> {
+    focusGeneration++;
     const plan = host.plan.value;
     if (!plan) return false;
     const address = index(plan).findField(target);
-    return address ? focusCell(address) : false;
+    return address ? locateCell(address, false, "field") : false;
   }
-  function reset(): void { selection.value = null; refresh(); }
+  function reset(): void { focusGeneration++; selection.value = null; refresh(); }
   return { selection, refresh, reset, focusCell, focusField, navigate, onClick, onKeydown, onCopy, onPaste, copySelection, pasteSelection };
 }

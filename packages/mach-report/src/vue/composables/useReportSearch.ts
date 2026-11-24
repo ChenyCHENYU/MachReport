@@ -24,6 +24,8 @@ export interface ReportSearchState {
   activeMatch: Ref<{ pageIndex: number; occurrence: number; target?: ReportSearchTarget } | null>;
   /** 分片搜索期间不阻塞预览滚动，输入/换单据会取消旧搜索。 */
   searching: Ref<boolean>;
+  /** Distinguishes explicit navigation to the same hit from an ordinary render/zoom refresh. */
+  navigationVersion: Ref<number>;
   toggle(): void;
   onInput(query: string): void;
   onNav(dir: 1 | -1): void;
@@ -49,6 +51,7 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
   const matchIndex = ref(0);
   const matchCount = ref(0);
   const searching = ref(false);
+  const navigationVersion = ref(0);
   // 每个命中页只保存一次累计数量；百万次重复文本命中也不创建百万个页号。
   let matches: { pageIndex: number; cumulative: number }[] = [];
   let targets = createSearchTargetIndex();
@@ -165,6 +168,7 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
   function onNav(dir: 1 | -1): void {
     const total = matchCount.value;
     if (total === 0 || searching.value) return;
+    navigationVersion.value++;
     matchIndex.value = (matchIndex.value + dir + total) % total;
     const target = activeMatch.value;
     if (target) gotoPage(target.pageIndex + 1);
@@ -181,7 +185,7 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
   onScopeDispose(reset);
 
   return {
-    visible, query, matchIndex, matchCount, activeMatch, searching,
+    visible, query, matchIndex, matchCount, activeMatch, searching, navigationVersion,
     toggle: () => { visible.value = !visible.value; },
     onInput, onNav,
     apply: (pageEl) => { if (query.value.trim()) highlight(pageEl, query.value.trim()); },
