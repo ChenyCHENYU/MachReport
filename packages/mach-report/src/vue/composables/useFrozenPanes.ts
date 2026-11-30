@@ -10,7 +10,6 @@ interface FrozenComponent { element: HTMLElement; component: PlanComponent; zInd
 interface FrozenConfig { count: number; headers: boolean; contextHeight: number; leftInset: number; topInset: number }
 interface FrozenPage { holder: HTMLElement; content: HTMLElement; overflow: string; index: number; components: FrozenComponent[]; restoreHeaders: Array<() => void>; standalone: FrozenComponent[] }
 const PX_PER_MM = 96 / 25.4;
-const MAX_CONTEXT_HEIGHT_MM = 32;
 const MIN_BODY_SPACE_PX = 64;
 
 /** Preview-only decoration: preserve real cells, editing addresses and original output geometry. */
@@ -141,7 +140,7 @@ export function useFrozenPanes(host: FrozenHost) {
     const topInset = headers && style ? (parseFloat(style.paddingTop) || 0) / scale : 0;
     // Keep room for the scrolling rows in short containers and at high zoom.
     const contextHeight = headers && options.freezeHeaderContext
-      ? Math.min(MAX_CONTEXT_HEIGHT_MM, Math.max(0, (viewport.clientHeight - MIN_BODY_SPACE_PX) / (PX_PER_MM * scale))) : 0;
+      ? Math.max(0, (viewport.clientHeight - MIN_BODY_SPACE_PX) / (PX_PER_MM * scale)) : 0;
     prepared = { count, headers, contextHeight, leftInset, topInset };
     synchronize(currentRoot, current, prepared);
     scroll();

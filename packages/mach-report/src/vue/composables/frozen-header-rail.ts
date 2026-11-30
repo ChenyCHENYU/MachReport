@@ -3,6 +3,7 @@ import type { PlanComponent, PlanPage } from "@agile-team/mach-report";
 interface MountedComponent { element: HTMLElement; component: PlanComponent }
 const PX_PER_MM = 96 / 25.4;
 const MAX_CONTEXT_ITEMS = 4;
+const MAX_CONTEXT_PREFIX_MM = 32;
 const pixels = (mm: number): string => `${mm * PX_PER_MM}px`;
 
 /** A compact, contiguous text prefix may travel with the first wide-table header. */
@@ -10,7 +11,9 @@ function leadingContext(page: PlanPage, headerIndex: number, heightLimit: number
   if (heightLimit <= 0 || page.layout !== "wide" || headerIndex < 1 || headerIndex > MAX_CONTEXT_ITEMS) return [];
   const header = page.components[headerIndex]!;
   const first = page.components[0]!;
-  if (header.topMm + header.heightMm - first.topMm > heightLimit) return [];
+  const prefixHeight = header.topMm - first.topMm;
+  // Wrapped column labels may make the header taller without making the text prefix less compact.
+  if (prefixHeight > MAX_CONTEXT_PREFIX_MM || prefixHeight + header.heightMm > heightLimit) return [];
   const result: number[] = [];
   let bottom = 0;
   for (let index = 0; index < headerIndex; index++) {

@@ -46,13 +46,16 @@ it("keeps original cells and freezes a generated header without per-scroll DOM r
   observer.disconnect(); f.scope.stop();
 });
 
-it("pins safe wide-table context with real header nodes, restores order and preserves rows in a short viewport", () => {
+it("pins compact context above a wrapped wide-table header and preserves rows in a short viewport", () => {
   const f = fixture();
   const page = f.planRef.value!.pages[0]!;
   const original = page.components[0]!;
   const title = { kind: "text" as const, leftMm: 10, topMm: 8, widthMm: 160, heightMm: 8, text: "电炉日报" };
   const context = { ...title, topMm: 18, heightMm: 5, text: "厂别 YTS0" };
-  const wide = { ...page, layout: "wide" as const, components: [title, context, { ...original, topMm: 26 }, ...page.components.slice(1).map(item => ({ ...item, topMm: item.topMm + 21 }))] };
+  // The three-line header increases the full band beyond 32 mm; the leading text remains compact.
+  const header = { ...original, topMm: 26, heightMm: 15.45875 };
+  const bodyOffset = header.topMm + header.heightMm - original.topMm - original.heightMm;
+  const wide = { ...page, layout: "wide" as const, components: [title, context, header, ...page.components.slice(1).map(item => ({ ...item, topMm: item.topMm + bodyOffset }))] };
   f.planRef.value = { ...f.planRef.value!, pages: [wide] };
   const content = renderPage(wide, 96, {}, document);
   f.holder.replaceChildren(content); f.root.style.paddingTop = "24px";

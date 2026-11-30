@@ -13,7 +13,11 @@ async function mountReport(page: Page, context = false, frozenColumns = 2): Prom
     if (!vueUrl || !reportUrl) throw new Error("Missing preview module URLs");
     const { createApp, h } = await import(vueUrl) as typeof import("vue");
     const { ReportPreview, createTableTemplate, createReportSource, useMachReport } = await import(reportUrl) as typeof import("../packages/mach-report/src/vue/index");
-    const columns = Array.from({ length: 32 }, (_, index) => ({ field: `c${index}`, header: `字段 ${index + 1}`, widthMm: 29 }));
+    const columns = Array.from({ length: 32 }, (_, index) => ({
+      field: `c${index}`,
+      header: context && index === 0 ? "精炼进站\n送电开始\n送电结束" : `字段 ${index + 1}`,
+      widthMm: 29
+    }));
     const detail = Array.from({ length: 132 }, (_, row) => Object.fromEntries(columns.map((column, index) => [column.field, `R${row + 1}C${index + 1}`])));
     const template = createTableTemplate({ layout: "wide", title: "纵向冻结验收", titleStyle: { align: "left" }, columns, listOptions: { rowHeightMm: 7, rowKey: "c0" } });
     if (context) {
@@ -133,7 +137,7 @@ test("生成宽表的真实表头在纵横滚动同一帧内稳定，分页边�
   })).toBe(true);
 });
 
-test("仅冻结表头时，标题和日期口径同行固定并在续页让位", async ({ page }, testInfo) => {
+test("多行列头保留标题和日期口径，继续滚动时由续页接替", async ({ page }, testInfo) => {
   await mountReport(page, true, 0);
   const root = page.locator("#vertical-freeze-fixture");
   const viewport = root.locator(".mrp-body");
@@ -142,6 +146,12 @@ test("仅冻结表头时，标题和日期口径同行固定并在续页让位",
   await expect(title).toBeVisible();
   await expect(metadata).toBeVisible();
   await expect(viewport.locator('[data-page="2"] .mr-kind-text')).toHaveCount(0);
+  const firstBandHeight = await page.evaluate(() => {
+    const components = (window as FixtureWindow).__verticalFreeze.report.getPlan()!.pages[0]!.components;
+    const header = components.find(item => item.table?.role === "header")!;
+    return header.topMm + header.heightMm - components[0]!.topMm;
+  });
+  expect(firstBandHeight).toBeGreaterThan(32);
   for (const zoom of ["100%", "150%"]) {
     await root.getByRole("button", { name: zoom, exact: true }).click();
     const result = await viewport.evaluate(async element => {
