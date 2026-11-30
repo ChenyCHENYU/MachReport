@@ -488,6 +488,7 @@ const pageWindow = usePageWindow(plan, zoom, {
 const { contentSize, windowRange, visiblePages, makeScrollHandler, refreshViewport } = pageWindow;
 const onViewportScroll = makeScrollHandler(currentPage, pageCount);
 const frozenPanes = useFrozenPanes({ root: containerRef, viewport: viewportRef, plan, zoom, options: () => effectiveInteraction.value });
+const nativePaneZoom = computed(() => !!(effectiveInteraction.value.freezeHeaders || effectiveInteraction.value.frozenColumns));
 // Apply new zoom insets in the same DOM flush; a deferred frame leaves a visible offset.
 watch([effectiveInteraction, zoom], () => frozenPanes.refresh(), { flush: "post" });
 
@@ -688,6 +689,7 @@ const { debugStats } = useDebugPanel(debugRef, {
 function onResize(): void {
   refreshViewport(viewportRef.value);
   pageRendering.refreshViewport();
+  frozenPanes.refresh();
   thumbs.schedule();
   if (zoomMode.value === "fit") applyFitZoom();
   revealSearchMatch(true);
@@ -854,7 +856,7 @@ defineExpose({ ...controller, state });
         @click="cells.onClick"
         @copy="cells.onCopy"
         @paste="cells.onPaste"
-        @scroll.passive="onViewportScroll($event.target as HTMLElement); pageRendering.refreshViewport(); frozenPanes.refresh()"
+        @scroll.passive="onViewportScroll($event.target as HTMLElement); pageRendering.refreshViewport(); frozenPanes.scroll()"
       >
         <div v-if="loading && !plan" class="mrp-state">{{ resolvedMessages.loading }}</div>
         <div v-else-if="errorMessage && !plan" class="mrp-state mrp-error">
@@ -870,7 +872,7 @@ defineExpose({ ...controller, state });
           <div
             ref="containerRef"
             class="mrp-scale-inner"
-            :style="{ transform: effectiveInteraction.frozenColumns ? undefined : `scale(${zoom})`, zoom: effectiveInteraction.frozenColumns ? zoom : undefined, transformOrigin: 'top left', width: `${contentSize.w}px` }"
+            :style="{ transform: nativePaneZoom ? undefined : `scale(${zoom})`, zoom: nativePaneZoom ? zoom : undefined, transformOrigin: 'top left', width: `${contentSize.w}px` }"
           >
             <div
               v-if="windowRange.padTopPx > 0"

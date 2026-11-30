@@ -27,6 +27,11 @@ interface MountedPage { page: PlanPage; element: HTMLElement; query: string; vie
 interface ViewportMeasurement { bounds: DOMRect; pageBounds: DOMRect; scale: number }
 const PX_PER_MM = 96 / 25.4;
 
+function frozenHeaderElement(element: HTMLElement | null, table: boolean): HTMLElement | null | undefined {
+  return table ? element?.closest<HTMLElement>(".mrp-header-with-context") ?? element
+    : element?.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-row-index="0"]');
+}
+
 /** Priority is synchronous for nextTick focus; all other new pages consume one animation frame. */
 export function usePageRendering(host: PageRenderingHost) {
   const mounted = new WeakMap<HTMLElement, MountedPage>();
@@ -187,7 +192,7 @@ export function usePageRendering(host: PageRenderingHost) {
     page.components.forEach((item, index) => {
       if (component.table ? item.table?.id !== component.table.id || item.table.role !== "header" : item !== component) return;
       const element = holder.querySelector<HTMLElement>(`[data-mr-component-index="${index}"]`);
-      const header = item.table ? element : element?.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-row-index="0"]');
+      const header = frozenHeaderElement(element, !!item.table);
       const edge = header?.getBoundingClientRect().bottom;
       if (edge !== undefined && edge <= high) bottom = Math.max(bottom, edge);
     });
@@ -235,8 +240,9 @@ export function usePageRendering(host: PageRenderingHost) {
     if (host.frozen?.().freezeHeaders) page.components.forEach((component, index) => {
       if (!component.grid || component.table && component.table.role !== "header") return;
       const element = holder.querySelector<HTMLElement>(`[data-mr-component-index="${index}"]`);
-      const header = component.table ? element : element?.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-row-index="0"]');
-      const rect = header?.getBoundingClientRect(), band = element?.getBoundingClientRect();
+      const header = frozenHeaderElement(element, !!component.table);
+      if (header?.contains(mark)) return;
+      const rect = header?.getBoundingClientRect(), band = component.table ? rect : element?.getBoundingClientRect();
       if (rect && band && rect.top <= bounds.top + 1 && rect.bottom <= bounds.bottom && band.left < target.right && band.right > target.left) top = Math.max(top, rect.bottom);
     });
     viewport.scrollLeft += scrollDelta(target.left, target.right, bounds.left, bounds.left + viewport.clientWidth);

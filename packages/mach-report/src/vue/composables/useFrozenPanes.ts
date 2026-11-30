@@ -2,23 +2,27 @@ import { onScopeDispose, type Ref } from "vue";
 import type { PlanComponent, RenderPlan } from "@agile-team/mach-report";
 import type { ReportInteractionOptions } from "../tools";
 import { resolveGridLayout } from "../../render/grid-geometry";
+import { freezeTableHeaders } from "./frozen-header-rail";
 
 interface FrozenHost { root: Ref<HTMLElement | null>; viewport: Ref<HTMLElement | null>; plan: Ref<RenderPlan | null>; zoom: Ref<number>; options(): ReportInteractionOptions }
 interface CellStyle { cell: HTMLElement; css: string }
-interface FrozenComponent { element: HTMLElement; component: PlanComponent; transform: string; zIndex: string; selector: string; cells: Map<HTMLElement, CellStyle>; layout: ReturnType<typeof resolveGridLayout>; headerHeightMm: number; table?: HTMLElement; tableCss?: string }
-interface FrozenPage { holder: HTMLElement; content: HTMLElement; overflow: string; index: number; components: FrozenComponent[] }
+interface FrozenComponent { element: HTMLElement; component: PlanComponent; zIndex: string; selector: string; cells: Map<HTMLElement, CellStyle>; layout: ReturnType<typeof resolveGridLayout>; headerHeightMm: number; table?: HTMLElement; tableCss?: string }
+interface FrozenConfig { count: number; headers: boolean; contextHeight: number; leftInset: number; topInset: number }
+interface FrozenPage { holder: HTMLElement; content: HTMLElement; overflow: string; index: number; components: FrozenComponent[]; restoreHeaders: Array<() => void>; standalone: FrozenComponent[] }
 const PX_PER_MM = 96 / 25.4;
+const MAX_CONTEXT_HEIGHT_MM = 32;
+const MIN_BODY_SPACE_PX = 64;
 
 /** Preview-only decoration: preserve real cells, editing addresses and original output geometry. */
 export function useFrozenPanes(host: FrozenHost) {
   let frame = 0, root: HTMLElement | null = null, plan: RenderPlan | null = null, key = "";
   let pages: FrozenPage[] = [];
   const dirty = new WeakSet<HTMLElement>();
-  let prepared = { count: 0, headers: false, inset: 0 };
+  let prepared: FrozenConfig = { count: 0, headers: false, contextHeight: 0, leftInset: 0, topInset: 0 };
   function restore(page: FrozenPage): void {
     page.content.style.overflow = page.overflow;
+    for (const restoreHeader of page.restoreHeaders) restoreHeader();
     for (const item of page.components) {
-      item.element.style.transform = item.transform;
       item.element.style.zIndex = item.zIndex;
       item.element.style.removeProperty("--mrp-freeze-y");
       for (const saved of item.cells.values()) {
@@ -35,10 +39,9 @@ export function useFrozenPanes(host: FrozenHost) {
     // A standalone grid freezes its first row, not the whole grid. Cache the rendered
     // band once, including merged anchors that extend through more than one row.
     const headerHeightMm = component.table ? component.heightMm : layout.cells.reduce((height, cell) => cell.ri === 0 ? Math.max(height, cell.heightMm) : height, layout.rows[0]?.size ?? 0);
-    const item: FrozenComponent = { element, component, transform: element.style.transform, zIndex: element.style.zIndex, selector: selectors.join(","), cells: new Map(), layout, headerHeightMm };
+    const item: FrozenComponent = { element, component, zIndex: element.style.zIndex, selector: selectors.join(","), cells: new Map(), layout, headerHeightMm };
     const header = headers && component.table?.role === "header";
-    if (header) { element.style.transform = "translate3d(0,var(--mrp-freeze-y,0px),0)"; element.style.zIndex = "var(--mrp-layer-header-component)"; }
-    else if (count) element.style.zIndex = "var(--mrp-layer-grid-component)";
+    if (!header && count) element.style.zIndex = "var(--mrp-layer-grid-component)";
     const table = element.querySelector<HTMLElement>("table");
     if (count && table) {
       item.table = table; item.tableCss = table.style.cssText;
@@ -77,36 +80,52 @@ export function useFrozenPanes(host: FrozenHost) {
       cell.classList.add("mrp-cell-frozen");
     });
   }
-  function preparePage(holder: HTMLElement, current: RenderPlan, count: number, headers: boolean, inset: number): FrozenPage | undefined {
+  function preparePage(holder: HTMLElement, current: RenderPlan, config: FrozenConfig): FrozenPage | undefined {
+    const { count, headers, contextHeight, leftInset, topInset } = config;
     const index = Number(holder.dataset.page) - 1, page = current.pages[index], content = holder.firstElementChild;
     if (!page || !(content instanceof HTMLElement)) return;
     const overflow = content.style.overflow;
     // clip preserves page paint bounds without creating an intermediate scroll container.
-    if (count) content.style.overflow = "clip";
+    content.style.overflow = "clip";
+    const elements = new Map<number, HTMLElement>();
     const components: FrozenComponent[] = [];
     holder.querySelectorAll<HTMLElement>("[data-mr-component-index]").forEach(element => {
-      const component = page.components[Number(element.dataset.mrComponentIndex)];
+      const index = Number(element.dataset.mrComponentIndex), component = page.components[index];
+      if (!component) return;
+      elements.set(index, element);
       // Rotated grids have a different coordinate system; keep their declared geometry intact.
-      if (component?.grid && !component.style?.rotateDeg) components.push(prepareComponent(element, component, count, headers, inset));
+      if (component.grid && !component.style?.rotateDeg && (count || headers && !component.table)) {
+        components.push(prepareComponent(element, component, count, headers, leftInset));
+      }
     });
-    return { holder, content, overflow, index, components };
+    const restoreHeaders = headers ? freezeTableHeaders(page, elements, contextHeight, topInset) : [];
+    const standalone = headers ? components.filter(item => !item.component.table) : [];
+    return { holder, content, overflow, index, components, restoreHeaders, standalone };
   }
-  function synchronize(currentRoot: HTMLElement, current: RenderPlan, count: number, headers: boolean, inset: number): void {
-    const nextKey = `${count}:${headers}:${inset}`;
+  function synchronize(currentRoot: HTMLElement, current: RenderPlan, config: FrozenConfig): void {
+    const { count, headers, contextHeight, leftInset, topInset } = config;
+    const nextKey = `${count}:${headers}:${contextHeight}:${leftInset}:${topInset}`;
+    const focused = key !== nextKey && root === currentRoot && plan === current ? currentRoot.ownerDocument.activeElement : undefined;
     if (root !== currentRoot || plan !== current || key !== nextKey) {
       pages.forEach(restore); pages = []; root = currentRoot; plan = current; key = nextKey;
     }
-    if (!headers && !count) return;
+    if (headers || count) synchronizePages(currentRoot, current, config);
+    if (focused instanceof HTMLElement && currentRoot.contains(focused) && currentRoot.ownerDocument.activeElement !== focused) {
+      focused.focus({ preventScroll: true });
+    }
+  }
+  function synchronizePages(currentRoot: HTMLElement, current: RenderPlan, config: FrozenConfig): void {
+    const { count, headers, leftInset } = config;
     const previous = new Map(pages.map(page => [page.holder, page]));
     pages = [];
     currentRoot.querySelectorAll<HTMLElement>(".mrp-page-holder").forEach(holder => {
       let page = previous.get(holder); previous.delete(holder);
       if (page && page.content !== holder.firstElementChild) { restore(page); page = undefined; }
       if (page && dirty.has(holder)) {
-        for (const item of page.components) decorateCells(item, count, headers, inset);
+        for (const item of page.components) decorateCells(item, count, headers, leftInset);
       }
       dirty.delete(holder);
-      page ??= preparePage(holder, current, count, headers, inset);
+      page ??= preparePage(holder, current, config);
       if (page) pages.push(page);
     });
     previous.forEach(restore);
@@ -115,21 +134,31 @@ export function useFrozenPanes(host: FrozenHost) {
     const viewport = host.viewport.value, currentRoot = host.root.value, current = host.plan.value;
     if (!viewport || !currentRoot || !current) { pages.forEach(restore); pages = []; return; }
     const options = host.options(), count = Math.max(0, Math.min(20, Math.floor(options.frozenColumns ?? 0))) || 0;
-    const inset = count ? (parseFloat(getComputedStyle(viewport).paddingLeft) || 0) / (host.zoom.value || 1) : 0;
-    prepared = { count, headers: !!options.freezeHeaders, inset };
-    synchronize(currentRoot, current, count, !!options.freezeHeaders, inset);
-    if (!options.freezeHeaders) return;
+    const headers = !!options.freezeHeaders;
+    const scale = host.zoom.value || 1;
+    const style = count || headers ? getComputedStyle(viewport) : undefined;
+    const leftInset = count && style ? (parseFloat(style.paddingLeft) || 0) / scale : 0;
+    const topInset = headers && style ? (parseFloat(style.paddingTop) || 0) / scale : 0;
+    // Keep room for the scrolling rows in short containers and at high zoom.
+    const contextHeight = headers && options.freezeHeaderContext
+      ? Math.min(MAX_CONTEXT_HEIGHT_MM, Math.max(0, (viewport.clientHeight - MIN_BODY_SPACE_PX) / (PX_PER_MM * scale))) : 0;
+    prepared = { count, headers, contextHeight, leftInset, topInset };
+    synchronize(currentRoot, current, prepared);
+    scroll();
+  }
+  function scroll(): void {
+    const viewport = host.viewport.value, current = host.plan.value;
+    if (!viewport || current !== plan || !current || !pages.some(page => page.standalone.length)) return;
     const scale = host.zoom.value || 1, bounds = viewport.getBoundingClientRect();
-    // Read once per mounted page, before writes. Scrolling never resets/re-measures each row/cell.
-    const positions = pages.map(page => ({ page, bounds: page.holder.getBoundingClientRect() }));
+    // Standalone grids keep their first-row fallback. List headers scroll natively without reads or writes.
+    const positions = pages.filter(page => page.standalone.length).map(page => ({ page, bounds: page.holder.getBoundingClientRect() }));
     for (const position of positions) {
       const { page, bounds: pageBounds } = position;
 
-      for (const item of page.components) {
-        if (item.component.table && item.component.table.role !== "header") continue;
+      for (const item of page.standalone) {
         const top = item.component.topMm * PX_PER_MM, height = item.headerHeightMm * PX_PER_MM;
         const pageBottom = current.pages[page.index]!.pageHeightMm;
-        const bottom = item.component.table ? pageBottom : Math.min(pageBottom, item.component.topMm + item.component.heightMm);
+        const bottom = Math.min(pageBottom, item.component.topMm + item.component.heightMm);
         const end = bottom * PX_PER_MM - top - height;
         const dy = Math.max(0, Math.min((bounds.top - pageBounds.top) / scale - top, end));
         item.element.style.setProperty("--mrp-freeze-y", `${dy}px`);
@@ -142,19 +171,19 @@ export function useFrozenPanes(host: FrozenHost) {
   }
   function mounted(holder: HTMLElement): void {
     if (root !== host.root.value || plan !== host.plan.value || !plan) { dirty.add(holder); refresh(); return; }
-    const { count, headers, inset } = prepared;
+    const { count, headers, leftInset } = prepared;
     if (!count && !headers) return;
     const page = pages.find(page => page.holder === holder);
     // Decorate newly created real cells before paint, without measuring layout after each page write.
     if (page && page.content === holder.firstElementChild) {
-      for (const item of page.components) decorateCells(item, count, headers, inset);
-    } else {
-      if (page) { restore(page); pages = pages.filter(item => item !== page); }
-      const next = preparePage(holder, plan, count, headers, inset);
-      if (next) pages.push(next);
+      for (const item of page.components) decorateCells(item, count, headers, leftInset);
+      return;
     }
+    if (page) { restore(page); pages = pages.filter(item => item !== page); }
+    const next = preparePage(holder, plan, prepared);
+    if (next) pages.push(next);
     schedule();
   }
   onScopeDispose(() => { if (frame) cancelAnimationFrame(frame); pages.forEach(restore); pages = []; });
-  return { refresh, schedule, mounted };
+  return { refresh, scroll, schedule, mounted };
 }

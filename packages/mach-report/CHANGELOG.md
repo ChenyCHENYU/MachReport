@@ -1,5 +1,11 @@
 # @agile-team/mach-report
 
+## 2.28.0
+
+### Minor Changes
+
+- 预览中的列表表头改为浏览器原生纵向冻结，消除脚本在滚动后补偿位移造成的抖动。支持 `interaction.freezeHeaderContext`，在适用的宽表模板中把紧凑的标题与说明一同固定在表头上方。滚动、缩放、分页与搜索定位沿用原报表数据，打印和导出保持原模板几何。
+
 ## 2.27.0
 
 ### Minor Changes

@@ -15,22 +15,28 @@ function fixture() {
   holder.className = "mrp-page-holder"; holder.dataset.page = "1"; holder.append(renderPage(plan.pages[0]!, 96, {}, document)); root.append(holder); document.body.append(root);
   vi.spyOn(root, "getBoundingClientRect").mockReturnValue(box(0, 0));
   const pageBox = vi.spyOn(holder, "getBoundingClientRect").mockReturnValue(box(-200, -70));
-  const options = { frozenColumns: 1, freezeHeaders: true };
+  let viewportHeight = 500;
+  Object.defineProperty(root, "clientHeight", { get: () => viewportHeight });
+  const options = { frozenColumns: 1, freezeHeaders: true, freezeHeaderContext: false };
   const planRef = shallowRef<RenderPlan | null>(plan);
   const zoom = shallowRef(1);
   const frozen = scope.run(() => useFrozenPanes({ root: shallowRef(root), viewport: shallowRef(root), plan: planRef, zoom, options: () => options }))!;
-  return { root, holder, pageBox, options, planRef, zoom, frozen, original, scope };
+  return { root, holder, pageBox, options, planRef, zoom, frozen, original, scope, resize: (height: number) => { viewportHeight = height; } };
 }
-it("keeps original cells/identities and updates one page offset without per-row layout reads or cell resets", () => {
+it("keeps original cells and freezes a generated header without per-scroll DOM reads or writes", () => {
   const f = fixture(); f.frozen.refresh();
   expect(f.root.querySelectorAll(".mrp-cell-frozen")).toHaveLength(51);
   const first = f.root.querySelector<HTMLElement>('.mrp-cell-frozen[data-mr-column-index="0"]')!;
+  const rail = f.root.querySelector(".mrp-header-rail")!;
+  const header = rail.querySelector<HTMLElement>('[data-mr-component-index="0"]')!;
+  expect(header.style.transform).toBe("");
   expect(first.style.getPropertyValue("--mrp-frozen-fill")).toBe("#e8eff8");
-  const observer = new MutationObserver(() => {}); observer.observe(f.root, { subtree: true, attributes: true });
+  const observer = new MutationObserver(() => {}); observer.observe(f.root, { subtree: true, attributes: true, childList: true });
   const reads = Array.from(f.root.querySelectorAll<HTMLElement>("[data-mr-component-index]"), node => vi.spyOn(node, "getBoundingClientRect"));
-  f.pageBox.mockReturnValue(box(-400, -160)); f.frozen.refresh(); f.frozen.refresh();
+  f.pageBox.mockClear(); f.pageBox.mockReturnValue(box(-400, -160)); f.frozen.scroll(); f.frozen.scroll();
   expect(reads.every(read => read.mock.calls.length === 0)).toBe(true);
-  expect(observer.takeRecords().filter(record => record.target instanceof HTMLTableCellElement)).toEqual([]);
+  expect(f.pageBox).not.toHaveBeenCalled();
+  expect(observer.takeRecords()).toEqual([]);
   expect(first.style.position).toBe("sticky");
   expect(first.style.left).toBe("0px");
   expect(first.style.transform).not.toContain("freeze-page-x");
@@ -38,6 +44,34 @@ it("keeps original cells/identities and updates one page offset without per-row 
   expect(f.root.querySelector(".mrp-cell-frozen")).toBe(first);
   expect(JSON.stringify(f.planRef.value)).toBe(f.original);
   observer.disconnect(); f.scope.stop();
+});
+
+it("pins safe wide-table context with real header nodes, restores order and preserves rows in a short viewport", () => {
+  const f = fixture();
+  const page = f.planRef.value!.pages[0]!;
+  const original = page.components[0]!;
+  const title = { kind: "text" as const, leftMm: 10, topMm: 8, widthMm: 160, heightMm: 8, text: "电炉日报" };
+  const context = { ...title, topMm: 18, heightMm: 5, text: "厂别 YTS0" };
+  const wide = { ...page, layout: "wide" as const, components: [title, context, { ...original, topMm: 26 }, ...page.components.slice(1).map(item => ({ ...item, topMm: item.topMm + 21 }))] };
+  f.planRef.value = { ...f.planRef.value!, pages: [wide] };
+  const content = renderPage(wide, 96, {}, document);
+  f.holder.replaceChildren(content); f.root.style.paddingTop = "24px";
+  const natural = Array.from(content.children);
+  const originalStyles = natural.slice(0, 3).map(node => node.getAttribute("style"));
+  f.options.freezeHeaderContext = true; f.frozen.refresh();
+  const band = content.querySelector<HTMLElement>(".mrp-header-with-context")!;
+  expect(Array.from(band.children)).toEqual(natural.slice(0, 3));
+  expect(band.style.top).toBe("-24px");
+  expect(band.querySelectorAll(".mrp-frozen-header-content")).toHaveLength(2);
+  f.resize(150); f.zoom.value = 1.5; f.frozen.refresh();
+  const headerOnly = content.querySelector<HTMLElement>(".mrp-header-sticky")!;
+  expect(headerOnly.style.top).toBe("-16px");
+  expect(Array.from(headerOnly.children)).toEqual(natural.slice(2, 3));
+  expect(content.querySelector(".mrp-header-with-context")).toBeNull();
+  f.options.freezeHeaders = false; f.options.frozenColumns = 0; f.frozen.refresh();
+  expect(Array.from(content.children)).toEqual(natural);
+  expect(natural.slice(0, 3).map(node => node.getAttribute("style"))).toEqual(originalStyles);
+  f.scope.stop();
 });
 it("restores all decorations on disable/disposal and refreshes newly painted pages", () => {
   const f = fixture(); f.frozen.refresh();

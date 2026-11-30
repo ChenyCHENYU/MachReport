@@ -31,6 +31,8 @@ export interface ReportInteractionOptions {
   calculations?: boolean;
   /** Screen-only frozen panes; exported geometry is unchanged. */
   freezeHeaders?: boolean;
+  /** Include a compact leading text band with the first frozen wide-table header. */
+  freezeHeaderContext?: boolean;
   /** Leading identity columns, from 0 to 20. */
   frozenColumns?: number;
   /** Show workbook sheets / report sections when available. Default true. */

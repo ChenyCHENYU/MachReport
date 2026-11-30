@@ -112,7 +112,10 @@ function mountGrid(input: ViewportGridMount): MountedGrid {
     if (pinned && !boxes.includes(pinned)) boxes.push(pinned);
     boxes.sort((a, b) => a.ri - b.ri || a.ci - b.ci);
     const key = boxes.map(box => `${box.ri}:${box.ci}`).join(";");
-    const visibleEdges = edges(window), edgeKey = visibleEdges.map(edge => `${edge.kind}:${edge.pos}:${edge.from}:${edge.to}`).join(";");
+    // A frozen list header keeps its real border strokes when the body scrolls beyond its original Y position.
+    const edgeWindow = frozen?.freezeHeaders && input.component.table?.role === "header"
+      ? { ...window, topMm: 0, heightMm: input.component.heightMm } : window;
+    const visibleEdges = edges(edgeWindow), edgeKey = visibleEdges.map(edge => `${edge.kind}:${edge.pos}:${edge.from}:${edge.to}`).join(";");
     const changed = key !== previous, edgesChanged = edgeKey !== previousEdges;
     if (changed) { previous = key; reconcileCells(input, boxes, cells, rows); }
     if (edgesChanged) { previousEdges = edgeKey; input.edgeHost.replaceChildren(...input.drawEdges(visibleEdges)); }
