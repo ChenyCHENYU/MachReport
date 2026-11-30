@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -10,6 +10,7 @@ import { RENDER_PLAN_SCHEMA_VERSION, type PlanPage } from "../schema/render-plan
 
 const page = (value = "hello"): PlanPage => ({ pageWidthMm: 210, pageHeightMm: 297, components: [{ kind: "text", leftMm: 5, topMm: 5, widthMm: 20, heightMm: 10, text: value }] });
 const identity = { scope: "tenant-a", id: "report", version: "query-1", plan: { schemaVersion: RENDER_PLAN_SCHEMA_VERSION } };
+const folderFor = (directory: string, id: string) => path.join(directory, createHash("sha256").update(JSON.stringify([identity.scope, id])).digest("hex"));
 const folders: string[] = [];
 afterEach(async () => { for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true }); });
 async function temporary(): Promise<string> { const folder = await mkdtemp(path.join(tmpdir(), "mach-document-")); folders.push(folder); return folder; }
@@ -52,6 +53,35 @@ describe("bounded progressive report documents", () => {
       expect(await reopened.remove(identity.scope, identity.id, identity.version)).toBe(false);
     } finally { await reopened.close(); }
   });
+  it("recovers a first write interrupted before the manifest rename even at the document limit", async () => {
+    const directory = await temporary(), store = await openFileReportDocumentStore({ directory, maxDocuments: 1 });
+    try { await writeReportDocument(store, { ...identity, pages: [page("kept")] }); }
+    finally { await store.close(); }
+
+    const empty = folderFor(directory, "interrupted-before-write");
+    const pending = folderFor(directory, "interrupted-before-rename");
+    await mkdir(empty);
+    await mkdir(pending);
+    await writeFile(path.join(pending, "manifest.json.pending-00000000-0000-4000-8000-000000000000"), "{");
+
+    const reopened = await openFileReportDocumentStore({ directory, maxDocuments: 1 });
+    try {
+      expect(await reopened.read(identity.scope, identity.id)).toMatchObject({ state: "complete", pageCount: 1 });
+      expect(await reopened.readPage(identity.scope, identity.id, identity.version, 0)).toEqual(page("kept"));
+      expect(await reopened.read(identity.scope, "interrupted-before-rename")).toBeUndefined();
+      expect((await readdir(directory)).sort()).toEqual([".document-writer-lock", path.basename(folderFor(directory, identity.id))].sort());
+    } finally { await reopened.close(); }
+  });
+  it("refuses to delete a document with a missing manifest and unexpected remaining content", async () => {
+    const directory = await temporary(), folder = folderFor(directory, identity.id);
+    await mkdir(folder);
+    const file = path.join(folder, "0.json");
+    const contents = JSON.stringify(page("may have been committed"));
+    await writeFile(file, contents);
+    await expect(openFileReportDocumentStore({ directory })).rejects.toMatchObject({ code: "input" });
+    expect(await readFile(file, "utf8")).toBe(contents);
+    expect(await readdir(directory)).not.toContain(".document-writer-lock");
+  });
   it("bounds counts, page bytes, total bytes and read windows without partial commits", async () => {
     expect(() => createMemoryReportDocumentStore({ maxPages: 0 })).toThrow(/预算/);
     const store = createMemoryReportDocumentStore({ maxDocuments: 1, maxPages: 1 });
@@ -77,6 +107,31 @@ describe("bounded progressive report documents", () => {
     const done = await writeReportDocument(store, { ...identity, pages: [page(), page()] });
     expect(done).toMatchObject({ state: "complete", pageCount: 2 });
   });
+  it("keeps the original producer error and fails the manifest when iterator cleanup throws", async () => {
+    const store = createMemoryReportDocumentStore();
+    const original = new Error("producer failed");
+    let closed = false;
+    const pages: Iterable<PlanPage> = {
+      [Symbol.iterator]() {
+        let first = true;
+        return {
+          next() {
+            if (!first) throw original;
+            first = false;
+            return { value: page("committed"), done: false };
+          },
+          return() {
+            closed = true;
+            throw new Error("iterator cleanup failed");
+          }
+        };
+      }
+    };
+    await expect(writeReportDocument(store, { ...identity, pages })).rejects.toBe(original);
+    expect(closed).toBe(true);
+    expect(await store.read(identity.scope, identity.id)).toMatchObject({ state: "failed", pageCount: 1, revision: 2, failure: { code: "generation" } });
+    expect(await store.readPage(identity.scope, identity.id, identity.version, 0)).toEqual(page("committed"));
+  });
   it("validates final metadata and rejects malformed pages and unsafe identities", async () => {
     const store = createMemoryReportDocumentStore(); await store.create(identity);
     expect(() => store.append(identity.scope, identity.id, identity.version, 0, { ...page(), pageWidthMm: -1 })).toThrow();
@@ -91,8 +146,10 @@ describe("bounded progressive report documents", () => {
   it("detects truncated or tampered disk manifests instead of accepting understated capacity", async () => {
     const directory = await temporary(), store = await openFileReportDocumentStore({ directory });
     await writeReportDocument(store, { ...identity, pages: [page()] }); await store.close();
-    const key = createHash("sha256").update(JSON.stringify([identity.scope, identity.id])).digest("hex"), file = path.join(directory, key, "manifest.json");
+    const file = path.join(folderFor(directory, identity.id), "manifest.json");
     const manifest = JSON.parse(await readFile(file, "utf8")); manifest.bytes = 1; await writeFile(file, JSON.stringify(manifest));
+    await expect(openFileReportDocumentStore({ directory })).rejects.toMatchObject({ code: "input" });
+    await writeFile(file, "null");
     await expect(openFileReportDocumentStore({ directory })).rejects.toMatchObject({ code: "input" });
     await writeFile(file, "{"); await expect(openFileReportDocumentStore({ directory })).rejects.toThrow();
   });

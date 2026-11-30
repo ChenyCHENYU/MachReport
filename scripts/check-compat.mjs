@@ -48,14 +48,15 @@ try {
     symlinkSync(dirname(createRequire(nodeTypes).resolve("undici-types/package.json")), resolve(scratch, "node_modules/undici-types"), "dir");
   }
   writeFileSync(resolve(scratch, "consumer.mts"), `
-import { ReportDocumentPreview, type ReportDocumentSource, ReportPreview, createProviderEditing, defineMachReportConfig, machReportPlugin, type ReportEditHistoryOptions, type ReportPreviewTask, type MachReportController, type MachReportTheme } from '@agile-team/mach-report/vue';
+import { ReportDocumentPreview, type ReportDocumentSource, type ReportDocumentMessages, ReportPreview, createProviderEditing, defineMachReportConfig, machReportPlugin, type ReportEditHistoryOptions, type ReportPreviewTask, type MachReportController, type MachReportTheme } from '@agile-team/mach-report/vue';
+import AsyncMachReportPlugin, { defineMachReportConfig as configureAsyncReport } from '@agile-team/mach-report/vue/async';
 import { createApp } from 'vue';
 import { ReportTemplateEditor, ExcelBindingWizard, RuleEditor, TemplateReviewPanel, type TemplateDraftStorage, type TemplateEditorMessages } from '@agile-team/mach-report/designer';
 import { createReportRuntime, type ReportRuntimeInput } from '@agile-team/mach-report/server';
 import { createNodeAutoReportExporter } from '@agile-team/mach-report/server/node';
 import type { XlsxStreamColumn } from '@agile-team/mach-report/xlsx/node';
 import type { ReportExportExecutionOptions } from '@agile-team/mach-report/worker';
-import { inspectOutputCapabilitiesSummary, type DiagnosticSummary, type OutputDiagnostic, type RenderPlan, type ReportCellEdit, type ReportProvider, type ReportProviderConflict, type ReportQueryContext, type ReportQuerySource, type ReportTaskEvent, type ReportTemplateDocument } from '@agile-team/mach-report';
+import { inspectOutputCapabilitiesSummary, type DiagnosticSummary, type OutputDiagnostic, type RenderPlan, type ReportCellEdit, type ReportPreparedEdit, type ReportProvider, type ReportProviderConflict, type ReportQueryContext, type ReportQuerySource, type ReportTaskEvent, type ReportTemplateDocument } from '@agile-team/mach-report';
 type PreviewProps = InstanceType<typeof ReportPreview>['$props'];
 const existingTheme: MachReportTheme = {
   shellBg: '#ffffff', shellFg: '#334155', toolbarBg: '#ffffff', toolbarBorder: '#e2e8f0', toolbarFg: '#334155',
@@ -66,14 +67,29 @@ const themeOverrides: Partial<MachReportTheme> = { colorScheme: 'dark', btnActiv
 const invalidTheme: Partial<MachReportTheme> = { colorScheme: 'automatic' };
 void [existingTheme, themeOverrides, invalidTheme];
 createApp({}).use(machReportPlugin, { config: defineMachReportConfig({ defaults: { theme: themeOverrides } }) });
+createApp({}).use(AsyncMachReportPlugin, { config: configureAsyncReport({ defaults: { theme: themeOverrides, showSettings: true } }) });
+// @ts-expect-error the lightweight config entry enforces the same boolean setting
+configureAsyncReport({ defaults: { showSettings: 'yes' } });
 declare const documentSource: ReportDocumentSource;
 const remoteProps: InstanceType<typeof ReportDocumentPreview>['$props'] = {source:documentSource};
+declare const existingDocumentMessages: Omit<ReportDocumentMessages, 'documentRetryPage'>;
+const compatibleDocumentMessages: ReportDocumentMessages = existingDocumentMessages;
+const remoteCustomMessages: InstanceType<typeof ReportDocumentPreview>['$props'] = {
+  source: documentSource, messages: { documentRetryPage: 'Retry page {page}' }
+};
 declare const remotePreview: InstanceType<typeof ReportDocumentPreview>;
 remotePreview.gotoPage(2); remotePreview.reload(); remotePreview.cancel(); remotePreview.export('pdf');
 // @ts-expect-error 远程页码与普通分页器一样必须为数字
 remotePreview.gotoPage('2');
-void remoteProps;
+void [remoteProps, compatibleDocumentMessages, remoteCustomMessages];
 const props: PreviewProps = { reportId: 'sample', onLoaded: (count: number) => { void count; } };
+declare const existingPreparedEdit: Omit<ReportPreparedEdit, 'commitAsync'>;
+const legacyPreparedEdit: ReportPreparedEdit = existingPreparedEdit;
+declare const preparedEdit: ReportPreparedEdit;
+const synchronousPlan: RenderPlan = preparedEdit.commit({ revision: 2 });
+const asynchronousPlan: Promise<RenderPlan> | undefined = preparedEdit.commitAsync?.({ revision: 2 });
+const recoveryProps: PreviewProps = { reportId: 'sample', messages: { savedPreviewRefreshRequired: 'Saved. Reload the report.' } };
+void [legacyPreparedEdit, synchronousPlan, asynchronousPlan, recoveryProps];
 // @ts-expect-error 参数必须为字符串字典
 const invalidParams: PreviewProps = { params: 12 };
 // @ts-expect-error loaded事件的参数必须为页数
@@ -126,6 +142,9 @@ const editing = createProviderEditing({ query: () => ({ datasets: {} }), save: a
 const editingProps: PreviewProps = { reportId: 'sample', editable: editing };
 const source: ReportQuerySource = { reportId: 'sample', reportIndex: 0, reportScope: '[0,"sample"]', revision: 'query-v1', sourceToken: 'query-token' };
 const queryContext: ReportQueryContext = { queryId: 'query-1', reportIds: Object.freeze(['sample']), params: Object.freeze({ date: '2026-11-07' }), sources: Object.freeze([source]) };
+const composed: ReportQueryContext = { ...queryContext, reportIds: ['sample', 'summary'], reportParams: [{ plant: 'A' }, { plant: 'B' }] };
+const plant: string | undefined = composed.reportParams?.[0]?.plant;
+void plant;
 const zeroConflict: ReportProviderConflict = { editIndex: 0, code: 'changed', message: 'Changed remotely', currentValue: 0, revision: 0 };
 const nullConflict: ReportProviderConflict = { ...zeroConflict, currentValue: null, revision: 'remote-v2' };
 const provider: ReportProvider = {

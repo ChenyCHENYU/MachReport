@@ -47,7 +47,8 @@ export function useTemplateDraftRecovery(options: {
   }
   function flush(): void {
     clearTimeout(timer); timer = undefined;
-    if (!current || available.value) return;
+    // A pending read has not established whether an older recoverable draft exists.
+    if (!current || checking.value || available.value) return;
     try {
       if (!options.pending()) { if (!unreadable) enqueue(null); return; }
       const raw = JSON.stringify(options.snapshot());

@@ -6,13 +6,15 @@ import { checkCooperativeAbort, drainCooperatively } from "../processing/coopera
 import { materializeSnapshot } from "./snapshot-materialization";
 
 interface Budget { nodes: number }
-interface ObjectStamp { object: object; prototype: object | null; keys: string[]; values: unknown[]; date?: number; length?: number }
-function checkBudget(budget: Budget, depth: number): void {
-  if (++budget.nodes > 1_000_000 || depth > 128) throw new ReportCellEditError("limit");
+interface ObjectStamp { object: object; prototype: object | null; keys: string[]; values: unknown[]; date?: number; length?: number; terminal: boolean }
+interface CaptureStamps { previous?: WeakMap<object, ObjectStamp>; next: WeakMap<object, ObjectStamp> }
+function checkBudget(budget: Budget, depth: number, count = 1): void {
+  budget.nodes += count;
+  if (budget.nodes > 1_000_000 || depth > 128) throw new ReportCellEditError("limit");
 }
 function ownValue(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  if (!descriptor || descriptor.get || descriptor.set) throw new ReportCellEditError("conflict");
+  if (!descriptor || "get" in descriptor) throw new ReportCellEditError("conflict");
   return descriptor.value;
 }
 function checkObject(value: object): void {
@@ -34,27 +36,38 @@ function capturedPrototype(object: object, array: boolean, date: boolean): objec
 function captureObject(object: object): ObjectStamp {
   const array = Array.isArray(object), date = object instanceof Date, prototype = capturedPrototype(object, array, date);
   const keys: string[] = [], values: unknown[] = [];
+  let terminal = true;
   for (const key of Reflect.ownKeys(object)) {
     if (array && key === "length") continue;
-    const descriptor = Object.getOwnPropertyDescriptor(object, key)!;
-    if (typeof key === "symbol" || key === "toJSON" || date || !descriptor.enumerable || descriptor.get || descriptor.set) throw new ReportCellEditError("conflict");
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (typeof key === "symbol" || key === "toJSON" || date || !descriptor?.enumerable || "get" in descriptor) throw new ReportCellEditError("conflict");
     if (array && !/^(0|[1-9]\d*)$/.test(key)) throw new ReportCellEditError("conflict");
-    keys.push(key); values.push(descriptor.value);
+    const value: unknown = descriptor.value;
+    keys.push(key); values.push(value);
+    const kind = typeof value;
+    if (kind === "object" && value !== null || kind === "function" || kind === "symbol") terminal = false;
   }
   if (array && keys.length !== object.length) throw new ReportCellEditError("conflict");
-  return { object, prototype, keys, values, ...(date ? { date: Date.prototype.getTime.call(object) } : {}), ...(array ? { length: object.length } : {}) };
+  return { object, prototype, keys, values, terminal, ...(date ? { date: Date.prototype.getTime.call(object) } : {}), ...(array ? { length: object.length } : {}) };
 }
-function collect(value: unknown, stamps: ObjectStamp[], active: Set<object>, budget: Budget, depth: number, seen?: Set<object>): void {
+function collect(value: unknown, stamps: ObjectStamp[], active: Set<object>, budget: Budget, depth: number, seen?: Set<object>, reuse?: CaptureStamps): void {
   checkBudget(budget, depth);
   if (typeof value === "function" || typeof value === "symbol") throw new ReportCellEditError("conflict");
   if (value === null || typeof value !== "object") return;
   if (active.has(value)) throw new ReportCellEditError("conflict");
-  if (seen?.has(value)) return;
+  if (reuse ? reuse.next.has(value) : seen?.has(value)) return;
   seen?.add(value);
-  active.add(value);
-  const stamp = captureObject(value);
+  const stamp = reuse?.previous?.get(value) ?? captureObject(value);
+  reuse?.next.set(value, stamp);
   stamps.push(stamp);
-  for (const item of stamp.values) collect(item, stamps, active, budget, depth + 1, seen);
+  // Scalar-only records cannot lead to another object or invalid field. Preserve each
+  // node's depth and count budget without recursing across its already captured scalars.
+  if (stamp.terminal) {
+    if (stamp.values.length) checkBudget(budget, depth + 1, stamp.values.length);
+    return;
+  }
+  active.add(value);
+  for (const item of stamp.values) collect(item, stamps, active, budget, depth + 1, seen, reuse);
   active.delete(value);
 }
 function matches(stamp: ObjectStamp): boolean {
@@ -69,7 +82,7 @@ function matches(stamp: ObjectStamp): boolean {
     if (stamp.length !== undefined && key === "length") continue;
     if (key !== keys[index]) return false;
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    if (!descriptor || !descriptor.enumerable || descriptor.get || descriptor.set || !Object.is(descriptor.value, values[index])) return false;
+    if (!descriptor?.enumerable || "get" in descriptor || !Object.is(descriptor.value, values[index])) return false;
     index++;
   }
   return true;
@@ -82,9 +95,19 @@ export function captureSessionGuard(parts: readonly ReportEditSessionPart[]): ()
 export function capturePlanGuard(plan: RenderPlan): () => boolean {
   return captureStructureGuard(plan, new Set());
 }
-function captureStructureGuard(value: unknown, seen?: Set<object>): () => boolean {
+/** Rebase stamps only after the preceding shared plan passed its exact commit fence. */
+export function createPlanGuardTracker() {
+  let previous: WeakMap<object, ObjectStamp> | undefined;
+  return (plan: RenderPlan, shared: boolean): (() => boolean) => {
+    const next = new WeakMap<object, ObjectStamp>();
+    const guard = captureStructureGuard(plan, undefined, { previous: shared ? previous : undefined, next });
+    previous = next;
+    return guard;
+  };
+}
+function captureStructureGuard(value: unknown, seen?: Set<object>, reuse?: CaptureStamps): () => boolean {
   const stamps: ObjectStamp[] = [];
-  collect(value, stamps, new Set(), { nodes: 0 }, 0, seen);
+  collect(value, stamps, new Set(), { nodes: 0 }, 0, seen, reuse);
   return () => { try { return stamps.every(matches); } catch { return false; } };
 }
 function clone(value: unknown, budget: Budget, depth: number, validate = false, copies?: WeakMap<object, object>): unknown {

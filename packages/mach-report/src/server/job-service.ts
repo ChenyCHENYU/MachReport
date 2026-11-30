@@ -1,4 +1,4 @@
-import { jobByteLength, jobRequestHash, type ReportJobPruneOptions, type ReportJobPruneResult } from "./job-retention";
+import { jobByteLength, jobRequestHash, terminalJob, type ReportJobPruneOptions, type ReportJobPruneResult } from "./job-retention";
 import { createReportJobHeartbeat } from "./job-heartbeat";
 import {
   cloneJob,
@@ -272,7 +272,27 @@ async function executeJob(
       message: "任务结果与请求的组合超过存储预算，请保存文件引用而非文件内容",
     };
   }
-  return persistJobOutcome(options.store, record, next);
+  return finishJob(options.store, record, next, owner, settings.now);
+}
+
+async function finishJob(
+  store: ReportJobStore,
+  record: ReportJobRecord,
+  next: ReportJobRecord,
+  owner: string,
+  now: () => number,
+): Promise<ReportJobRecord> {
+  try {
+    return await persistJobOutcome(store, record, next);
+  } catch (error) {
+    if (!(error instanceof ReportJobError) || error.code !== "conflict") throw error;
+    const latest = await required(store, record.scope, record.id), updatedAt = now();
+    if (!owned(latest, owner, updatedAt, record.attempt))
+      throw new ReportJobError("lease", "任务租约已失效，迟到结果不会写回");
+    if (!latest.cancelRequested) throw error;
+    // The cancellation won the CAS while this attempt was saving its outcome.
+    return mutate(store, latest, { status: "cancelled", updatedAt }, ["lease", "result", "error"]);
+  }
 }
 
 async function persistJobOutcome(store: ReportJobStore, record: ReportJobRecord, next: ReportJobRecord): Promise<ReportJobRecord> {
@@ -400,15 +420,19 @@ export function createReportJobService(
       return active;
     },
     cancel: async (scope, id) => {
-      const record = await required(options.store, scope, id);
-      if (record.status !== "queued" && record.status !== "running")
-        return record;
-      return mutate(options.store, record, {
-        updatedAt: settings.now(),
-        ...(record.status === "queued"
-          ? { status: "cancelled" }
-          : { cancelRequested: true }),
-      });
+      let record = await required(options.store, scope, id);
+      for (let retry = 0; !terminalJob(record) && !record.cancelRequested; retry++) {
+        try {
+          return await mutate(options.store, record, {
+            updatedAt: settings.now(),
+            ...(record.status === "queued" ? { status: "cancelled" } : { cancelRequested: true }),
+          });
+        } catch (error) {
+          if (retry || !(error instanceof ReportJobError) || error.code !== "conflict") throw error;
+          record = await required(options.store, scope, id);
+        }
+      }
+      return record;
     },
     retry: async (scope, id, revision) => {
       const record = await required(options.store, scope, id);

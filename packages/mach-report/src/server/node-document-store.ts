@@ -8,6 +8,7 @@ export interface FileReportDocumentStore extends ReportDocumentStore { close(): 
 export interface FileReportDocumentStoreOptions extends ReportDocumentBudget { directory: string }
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 const keyFor = (scope: string, id: string) => createHash("sha256").update(documentIdentity(scope, id)).digest("hex");
+const pendingDocumentFile = /^(?:manifest|0|[1-9]\d*)\.json\.pending-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 async function readJson<T>(file: string, maxBytes: number): Promise<T> {
   const stat = await fs.lstat(file);
   if (!stat.isFile() || stat.size > maxBytes) throw new ReportDocumentError("capacity", "文档文件类型或大小无效");
@@ -20,15 +21,30 @@ async function atomicJson(file: string, value: unknown): Promise<void> {
     await fs.rename(temporary, file);
   } finally { await fs.unlink(temporary).catch((error: unknown) => { if (code(error) !== "ENOENT") throw error; }); }
 }
+async function removeUncommittedDocument(location: string): Promise<void> {
+  // Before the first manifest commit, there can only be an empty directory or the initial temporary file.
+  const entries = await fs.readdir(location, { withFileTypes: true });
+  const temporary = entries[0];
+  if (entries.length > 1 || temporary && (!temporary.isFile() || !temporary.name.startsWith("manifest.json.") || !pendingDocumentFile.test(temporary.name))) {
+    throw new ReportDocumentError("input", "文档清单缺失且目录包含未识别内容");
+  }
+  if (temporary) await fs.unlink(path.join(location, temporary.name));
+  await fs.rmdir(location);
+}
 async function loadManifests(directory: string, budget: Required<ReportDocumentBudget>): Promise<ReportDocumentManifest[]> {
   const folders = (await fs.readdir(directory)).filter(value => /^[a-f0-9]{64}$/.test(value));
-  if (folders.length > budget.maxDocuments) throw new ReportDocumentError("capacity", "文档数量超过目录预算");
   const manifests: ReportDocumentManifest[] = [];
   for (const folder of folders) {
     const location = path.join(directory, folder), stat = await fs.lstat(location);
     if (!stat.isDirectory()) throw new ReportDocumentError("input", "文档目录不允许符号链接");
-    const manifest = await readJson<ReportDocumentManifest>(path.join(location, "manifest.json"), budget.maxManifestBytes);
-    if (keyFor(manifest.scope, manifest.id) !== folder || !Number.isSafeInteger(manifest.pageCount) || manifest.pageCount < 0 || manifest.pageCount > budget.maxPages) throw new ReportDocumentError("input", "文档清单身份或页数无效");
+    const manifest = await readJson<ReportDocumentManifest>(path.join(location, "manifest.json"), budget.maxManifestBytes).catch(async (error: unknown) => {
+      if (code(error) !== "ENOENT") throw error;
+      await removeUncommittedDocument(location);
+      return undefined;
+    });
+    if (manifest === undefined) continue;
+    if (manifests.length >= budget.maxDocuments) throw new ReportDocumentError("capacity", "文档数量超过目录预算");
+    if (!manifest || keyFor(manifest.scope, manifest.id) !== folder || !Number.isSafeInteger(manifest.pageCount) || manifest.pageCount < 0 || manifest.pageCount > budget.maxPages) throw new ReportDocumentError("input", "文档清单身份或页数无效");
     let bytes = documentBytes(manifest);
     for (let index = 0; index < manifest.pageCount; index++) {
       const page = await fs.lstat(path.join(location, `${index}.json`));
@@ -38,8 +54,8 @@ async function loadManifests(directory: string, budget: Required<ReportDocumentB
     if (bytes !== manifest.bytes) throw new ReportDocumentError("input", "文档字节数与已提交页不一致");
     // Ignore/unlink only known uncommitted remnants while the exclusive writer lock is held.
     for (const name of await fs.readdir(location)) {
-      const page = /^(\d+)\.json$/.exec(name);
-      if (page && Number(page[1]) >= manifest.pageCount || /\.pending-[a-f0-9-]{36}$/.test(name)) await fs.unlink(path.join(location, name));
+      const page = /^(0|[1-9]\d*)\.json$/.exec(name);
+      if (page && Number(page[1]) >= manifest.pageCount || pendingDocumentFile.test(name)) await fs.unlink(path.join(location, name));
     }
     manifests.push(manifest);
   }

@@ -11,7 +11,8 @@ export type { TreeTableOptions, TreeRow, TreeTable, ReportPageFlow, ReportFlowBa
 export * from "./render/grid-geometry";
 export * from "./render/style";
 export * from "./render/dom";
-export * from "./render/canvas";
+export { createCanvasPager, measurePageSizePx, planFontSizePx, renderPlanToCanvas, renderPlanToCanvasAsync, renderPlanToImages } from "./render/canvas";
+export type { AsyncCanvasRenderOptions, CanvasPager, CanvasPagerOptions, CanvasRenderOptions, CanvasRenderResult, ImageRenderOptions, ImageRenderResult } from "./render/canvas";
 export type { CanvasImageLoader } from "./render/canvas-images";
 export * from "./render/window";
 export * from "./builder/template-builder";

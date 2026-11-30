@@ -22,6 +22,55 @@ function dense(rows = 5000): RenderPlan {
 }
 
 describe("bounded search target lookup", () => {
+  it.each(["debounce", "scan"])("pauses a pending %s when closed and resumes only when reopened", async (phase) => {
+    vi.useFakeTimers();
+    const unrelated = dense(5000).pages[0]!;
+    for (const component of unrelated.components) component.text = "unrelated";
+    const source = { ...dense(2), pages: [unrelated, dense(2).pages[0]!] };
+    const { search, goto } = use(source);
+    search.toggle();
+    search.onInput("needle");
+    if (phase === "scan") await vi.advanceTimersByTimeAsync(0);
+    expect(search.searching.value).toBe(true);
+    search.toggle();
+    await vi.runAllTimersAsync();
+    expect(search.visible.value).toBe(false);
+    expect(search.query.value).toBe("needle");
+    expect(search.searching.value).toBe(false);
+    expect(search.matchCount.value).toBe(0);
+    expect(goto).not.toHaveBeenCalled();
+    search.toggle();
+    await vi.runAllTimersAsync();
+    expect(goto).toHaveBeenCalledExactlyOnceWith(2);
+    expect(search.matchCount.value).toBe(2);
+    search.onNav(1);
+    expect(search.activeMatch.value?.target?.componentIndex).toBe(1);
+    goto.mockClear();
+    search.toggle(); search.toggle();
+    await vi.runAllTimersAsync();
+    expect(goto).not.toHaveBeenCalled();
+    expect(search.activeMatch.value?.target?.componentIndex).toBe(1);
+  });
+
+  it("cancels an overflow lookup on close and resumes the same hit on explicit reopen", async () => {
+    vi.useFakeTimers();
+    const { search, goto } = use(dense());
+    search.toggle(); search.onInput("needle");
+    await vi.runAllTimersAsync();
+    goto.mockClear();
+    search.matchIndex.value = 2500;
+    expect(search.searching.value).toBe(true);
+    search.toggle();
+    await vi.runAllTimersAsync();
+    expect(search.searching.value).toBe(false);
+    expect(search.activeMatch.value).toBeNull();
+    expect(goto).not.toHaveBeenCalled();
+    search.toggle();
+    await vi.runAllTimersAsync();
+    expect(goto).toHaveBeenCalledExactlyOnceWith(1);
+    expect(search.activeMatch.value?.target?.componentIndex).toBe(2500);
+  });
+
   it("reuses scan targets for the final unique hit in a valid 180000-cell page", async () => {
     vi.useFakeTimers();
     const rows = 900, columns = 200;
@@ -68,6 +117,28 @@ describe("bounded search target lookup", () => {
     expect(search.activeMatch.value?.target).toMatchObject({ componentIndex: 0, occurrence: 0 });
     search.matchIndex.value = 2500; scope.stop();
     await vi.runAllTimersAsync(); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("starts distant lookups within a bounded neighborhood of a dense grid hit", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    const rows = 400, columns = 80;
+    const source = dense(1);
+    source.pages[0]!.components[0] = { kind: "rect", leftMm: 0, topMm: 0, widthMm: columns * 2, heightMm: rows * 2,
+      grid: { colWidthsMm: Array(columns).fill(2), rowHeightsMm: Array(rows).fill(2), cells: Array.from({ length: rows }, () =>
+        Array.from({ length: columns }, () => ({ get text() { reads++; return "needle"; } }))) } };
+    const { search } = use(source);
+    search.onInput("needle"); await vi.runAllTimersAsync();
+    expect(search.matchCount.value).toBe(rows * columns);
+    for (const ordinal of [25_031, 25_032, 25_033, 19_999]) {
+      reads = 0;
+      search.matchIndex.value = ordinal;
+      expect(search.searching.value).toBe(true);
+      await vi.runAllTimersAsync();
+      expect(search.searching.value).toBe(false);
+      expect(search.activeMatch.value?.target).toEqual({ componentIndex: 0, rowIndex: Math.floor(ordinal / columns), columnIndex: ordinal % columns, occurrence: 0 });
+      expect(reads).toBeLessThan(400);
+    }
   });
 
   it("retains at most 1024 intervals even for dense targets and compresses a million same-cell hits", () => {

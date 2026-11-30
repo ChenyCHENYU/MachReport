@@ -55,6 +55,31 @@ describe("交互：键盘翻页与缩放", () => {
     wrapper.unmount();
   });
 
+  it("首页和末页保留不能翻页的滚动按键，其他翻页动作仍生效", async () => {
+    const wrapper = await mounted();
+    const viewport = wrapper.get<HTMLElement>(".mrp-body").element;
+    const press = (key: string) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      viewport.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    try {
+      viewport.scrollTop = 28;
+      expect(press("PageUp")).toBe(false);
+      expect(press("Home")).toBe(false);
+      expect(viewport.scrollTop).toBe(28);
+      expect(press("PageDown")).toBe(true);
+      await vi.waitFor(() => expect(wrapper.text()).toContain("2 / 2"));
+      viewport.scrollTop += 32;
+      const tailPosition = viewport.scrollTop;
+      expect(press("PageDown")).toBe(false);
+      expect(press("End")).toBe(false);
+      expect(viewport.scrollTop).toBe(tailPosition);
+      expect(press("PageUp")).toBe(true);
+      await vi.waitFor(() => expect(wrapper.text()).toContain("1 / 2"));
+    } finally { wrapper.unmount(); }
+  });
+
   it("+/- 键缩放（transform 数值变化且模式切 raw）", async () => {
     const wrapper = await mounted();
     const vp = wrapper.element.querySelector(".mrp-body") as HTMLElement;
@@ -81,6 +106,25 @@ describe("交互：键盘翻页与缩放", () => {
 });
 
 describe("交互：搜索", () => {
+  it("Esc cancels a pending jump and restores focus until the user reopens search", async () => {
+    const wrapper = await mounted();
+    const toggle = wrapper.get('button[aria-label="内容搜索"]');
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await toggle.trigger("click");
+      await wrapper.get(".mrp-search-input").setValue("冷轧薄板");
+      await wrapper.get(".mrp-search-input").trigger("keydown", { key: "Escape" });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(wrapper.text()).toContain("1 / 2");
+      expect(wrapper.find(".mrp-search-input").exists()).toBe(false);
+      expect(wrapper.find("mark.mrp-hit").exists()).toBe(false);
+      expect(document.activeElement).toBe(toggle.element);
+      await toggle.trigger("click");
+      expect(wrapper.get<HTMLInputElement>(".mrp-search-input").element.value).toBe("冷轧薄板");
+      expect(wrapper.text()).toContain("2 / 2");
+    } finally { wrapper.unmount(); vi.useRealTimers(); }
+  });
+
   it("Enter/Shift+Enter 导航，IME 不触发，Esc 关闭且 Ctrl+F 可重新聚焦", async () => {
     const wrapper = await mounted();
     const viewport = wrapper.find(".mrp-body");

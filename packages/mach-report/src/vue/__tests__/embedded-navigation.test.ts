@@ -73,6 +73,28 @@ it.each(["menu", "toolbar"] as const)("keeps standalone %s exports at the prefer
   expect(document.activeElement).toBe(wrapper.get(".mrp-export-trigger").element);
 });
 
+it("opens the export menu at the enabled boundary and navigates across grouped host actions", async () => {
+  const wrapper = mount(ReportExportMenu, { attachTo: document.body, props: { messages: DEFAULT_MESSAGES, formats: ["xlsx", "pdf"],
+    actions: [{ id: "original", label: "Original workbook" }, { id: "archive", label: "Unavailable archive", disabled: true }] } });
+  wrappers.push(wrapper);
+  const trigger = wrapper.get(".mrp-export-trigger");
+  const item = (label: string) => wrapper.get(`[role="menuitem"][aria-label="${label}"]`);
+  const xlsx = () => item(DEFAULT_MESSAGES.exportExcel), pdf = () => item(DEFAULT_MESSAGES.exportPdf), original = () => item("Original workbook");
+  (trigger.element as HTMLElement).focus();
+  await trigger.trigger("keydown", { key: "ArrowUp" }); await nextTick();
+  expect(document.activeElement).toBe(original().element);
+  await original().trigger("keydown", { key: "ArrowUp" });
+  expect(document.activeElement).toBe(pdf().element);
+  await pdf().trigger("keydown", { key: "End" });
+  expect(document.activeElement).toBe(original().element);
+  await original().trigger("keydown", { key: "Escape" }); await nextTick();
+  expect(document.activeElement).toBe(trigger.element);
+  await trigger.trigger("keydown", { key: "ArrowDown" }); await nextTick();
+  expect(document.activeElement).toBe(xlsx().element);
+  await xlsx().trigger("keydown", { key: "ArrowUp" });
+  expect(document.activeElement).toBe(original().element);
+});
+
 it("adapts toolbar content to its observed width without applying inline-size containment", async () => {
   let width = 700, update!: ResizeObserverCallback;
   const disconnect = vi.fn();

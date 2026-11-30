@@ -11,6 +11,8 @@ import type { ReportCalculationMessages } from "./composables/useSelectionCalcul
 import { DEFAULT_PRINT_MESSAGES, type ReportPrintMessages, type ReportPrintOptions } from "./print-options";
 import { DEFAULT_CONFLICT_MESSAGES, type ConflictReviewMessages } from "./conflict-messages";
 import { DEFAULT_DOCUMENT_MESSAGES, type ReportDocumentMessages } from "./document-messages";
+import { defineMachReportConfig, type MachReportConfig, type MachReportConfigInput } from "./config-definition";
+export { defineMachReportConfig, defineMachReportPreset, type MachReportConfig, type MachReportConfigInput, type MachReportPreset } from "./config-definition";
 
 /**
  * 配置中心（对齐 mach-table 的 defineMachTableConfig 体验）：
@@ -22,6 +24,7 @@ import { DEFAULT_DOCUMENT_MESSAGES, type ReportDocumentMessages } from "./docume
 /** 工具栏与状态文案（默认简体中文；出海场景覆写） */
 export interface MachReportMessages extends Partial<ReportDocumentMessages>, Partial<ReportCalculationMessages>, Partial<ReportDataReviewMessages>, Partial<ConflictReviewMessages>, ReportPrintMessages, ReportParamOptionsMessages {
   previousSnapshot?: string;
+  savedPreviewRefreshRequired?: string;
   importOmitted?: string;
   reviewTools?: string;
   validationTitle?: string;
@@ -280,6 +283,7 @@ export const DEFAULT_MESSAGES: MachReportMessages = {
   importOmitted: "另有 {count} 项同类提示；可缩小导入范围查看详细位置。",
   ...DEFAULT_CONFLICT_MESSAGES,
   previousSnapshot: "当前保留上次成功结果，刷新成功后恢复编辑和输出。",
+  savedPreviewRefreshRequired: "修改已保存。当前预览尚未同步，请重新读取报表。",
   ...PARAM_OPTIONS_MESSAGES,
   ...DEFAULT_DATA_REVIEW_MESSAGES,
   reviewTools: "数据工具", validationTitle: "数据校验", validationError: "错误", validationWarning: "提示", validationDataset: "全表", validationRow: "行", validationMore: "请缩小范围查看更多问题",
@@ -490,28 +494,6 @@ export interface MachReportDefaults {
   dataComparison?: ReportDataComparisonReviewOptions | false;
   /** 默认关闭；启用后提供导入按钮。ExcelJS 仅在导入时加载。 */
   excelImport?: boolean | ExcelImportOptions;
-}
-
-export type MachReportPreset = MachReportDefaults;
-
-export interface MachReportConfig {
-  defaults: MachReportDefaults;
-  presets: Record<string, MachReportPreset>;
-  /** 默认启用的 preset 名 */
-  defaultPreset?: string;
-}
-
-/** 应用配置输入：只声明需要的 defaults 或 presets，省略层由包内补齐。 */
-export type MachReportConfigInput = Partial<MachReportConfig>;
-
-/** 类型化配置声明，归一化为完整配置，便于直接传给插件或路由层。 */
-export function defineMachReportConfig(config: MachReportConfigInput = {}): MachReportConfig {
-  return { ...config, defaults: config.defaults ?? {}, presets: config.presets ?? {} };
-}
-
-/** 类型化 preset 声明 */
-export function defineMachReportPreset(preset: MachReportPreset): MachReportPreset {
-  return preset;
 }
 
 export type ResolvedConfig = Required<

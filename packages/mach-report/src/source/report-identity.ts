@@ -7,3 +7,7 @@ export function reportOccurrenceScope(index: number, reportId: string): string {
 export function reportSourceScope(index: number, reportId: string, shared?: string): string {
   return shared === undefined ? reportOccurrenceScope(index, reportId) : JSON.stringify(["shared", shared]);
 }
+
+export function reportTableScopePrefix(index: number, reportId: string): string {
+  return `${reportOccurrenceScope(index, reportId).slice(0, -1)},`;
+}

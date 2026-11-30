@@ -1,4 +1,4 @@
-import { onScopeDispose, ref, shallowRef, type Ref } from "vue";
+import { computed, onScopeDispose, ref, shallowRef, type Ref } from "vue";
 import type { AssetRenderOptions, RenderPlan, ReportQueryContext } from "@agile-team/mach-report";
 import type { ReportRefreshOptions } from "../tools";
 import type { PlanFetcher } from "../adapters";
@@ -10,10 +10,12 @@ import { forwardOutputAbort } from "../../output/progress";
 import { scopeQueryDiagnostics } from "../query-diagnostics";
 import { cloneReportSnapshot } from "../snapshot";
 import { importPreviewPlan } from "../preview-plan";
-import { queryPreviewPlan } from "../preview-query";
+import { queryPreviewPlan, type PreviewQueryResult } from "../preview-query";
+import { sameQueryScope } from "../query-context";
 import { useLoadTiming } from "./useReportSearch";
 import type { usePreviewTask } from "./usePreviewTask";
 import { usePreviewDiagnostics } from "./usePreviewDiagnostics";
+import { hasOldSavedPreviewData, type SavedPreviewEvidence } from "./saved-preview-freshness";
 
 export interface PreviewQueryCandidate {
   plan: RenderPlan;
@@ -34,7 +36,10 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
 }) {
   const plan = shallowRef<RenderPlan | null>(null);
   const loading = ref(false), importing = ref(false), stale = ref(false);
+  const savedRefresh = shallowRef<{ plan: RenderPlan; context: Readonly<ReportQueryContext> | null; evidence: SavedPreviewEvidence }>();
+  const savedPreview = computed(() => savedRefresh.value?.plan);
   let loadedKey: string | undefined;
+  let loadedRequestParams: Readonly<Record<string, string>> | undefined;
   const loadedContext = shallowRef<Readonly<ReportQueryContext> | null>(null);
   let loadedFetcher: PlanFetcher | null = null;
   const importedResult = shallowRef<Pick<ExcelImportResult, "sheets" | "warnings" | "diagnostics" | "diagnosticSummary"> | null>(null);
@@ -47,8 +52,10 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
     importing.value = false;
     stale.value = false;
     loadedKey = undefined;
+    loadedRequestParams = undefined;
     importedResult.value = null;
     plan.value = null;
+    savedRefresh.value = undefined;
     loadedContext.value = null;
     loadedFetcher = null;
     diagnostics.reset();
@@ -75,7 +82,7 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
   function readQueryParams(): Record<string, string> | null {
     const query = source.readParams();
     if (query.params) return query.params;
-    if (!policy.refresh?.().retainPrevious || !plan.value) invalidate();
+    if (!(savedPreview.value || policy.refresh?.().retainPrevious) || !plan.value) invalidate();
     else stale.value = true;
     errorMessage.value = query.quiet ? "" : query.error!.message;
     if (!query.quiet) {
@@ -87,9 +94,10 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
 
   function beginRefresh(params: Record<string, string>) {
     const refresh = policy.refresh?.();
-    const retained = !!refresh?.retainPrevious && !!plan.value && !!loadedContext.value;
+    const retained = !!plan.value && (!!savedPreview.value || !!refresh?.retainPrevious && !!loadedContext.value);
     const requestedKey = refresh?.key;
-    const preservePosition = retained && requestedKey === loadedKey && sameContext(source.ids(), params, loadedContext.value!);
+    const preservePosition = retained && requestedKey === loadedKey && !!loadedRequestParams && !!loadedContext.value
+      && sameContext(source.ids(), params, { reportIds: loadedContext.value.reportIds, params: loadedRequestParams });
     if (retained) { stale.value = true; diagnostics.reset(); }
     else invalidate();
     return { retained, requestedKey, preservePosition };
@@ -127,7 +135,7 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
     errorMessage.value = "";
     exportNotice.value = null;
     const previousDiagnostics = diagnostics.capture();
-    const { retained, requestedKey, preservePosition } = beginRefresh(params);
+    const { retained, requestedKey, preservePosition: sameRequest } = beginRefresh(params);
     const t0 = timing.start();
     const controller = new AbortController();
     loadController = controller;
@@ -156,11 +164,15 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
         onWarning: reportWarning
       }, policy.assets(), operation.update);
       if (!isCurrentLoad(seq, controller)) return;
+      assertUpdatedSavedPreview(next);
+      const preservePosition = sameRequest && !!loadedContext.value && sameQueryScope(next.context, loadedContext.value);
       view.invalidate(preservePosition);
       importedResult.value = null;
       plan.value = next.plan;
+      savedRefresh.value = undefined;
       stale.value = false;
       loadedKey = requestedKey;
+      loadedRequestParams = next.requestedParams;
       loadedContext.value = next.context;
       loadedFetcher = fetcher;
       diagnostics.inspectSummary(next.plan, "dom");
@@ -179,6 +191,7 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
       const detail = toErrorDetail(normalized);
       reportError(normalized.message, detail.code, detail.cause);
     } finally {
+      operation.finish("cancelled");
       if (seq === reloadSeq) loading.value = false;
       if (loadController === controller) loadController = null;
     }
@@ -198,12 +211,14 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
     preparedDiagnostics.reset();
     try {
       const candidate = await queryPreviewPlan(fetcher, {
-        reportIds: [...previousContext.reportIds], params: { ...previousContext.params }, signal: controller.signal,
+        reportIds: [...previousContext.reportIds], params: { ...(loadedRequestParams ?? previousContext.params) }, reportParams: previousContext.reportParams, signal: controller.signal,
         taskId: `${previousContext.queryId ?? "query"}:conflict:${sequence}`,
         onQueryResult: (id, result, index) => { if (current()) preparedDiagnostics.addMany(scopeQueryDiagnostics(previousContext.reportIds, id, result.diagnostics ?? [], index)); },
         onWarning: message => { if (current()) preparedDiagnostics.add({ code: "layout", severity: "warning", message }); },
       }, policy.assets());
       if (!current()) throw new DOMException("The report query was replaced", "AbortError");
+      if (!sameQueryScope(previousContext, candidate.context)) throw new MachReportError("edit", "重查返回了不同的报表参数，请重新查询后编辑。");
+      assertUpdatedSavedPreview(candidate);
       preparedDiagnostics.inspectSummary(candidate.plan, "dom");
       const captured = preparedDiagnostics.capture();
       let accepted = false;
@@ -224,11 +239,27 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
         }
         diagnostics.restore(captured, true);
         if (!currentGeneration() || plan.value !== candidate.plan || loadedContext.value !== candidate.context) return false;
+        savedRefresh.value = undefined;
         view.accepted("query", true);
         events.loaded(candidate.plan.pages.length);
         return currentGeneration() && plan.value === candidate.plan && loadedContext.value === candidate.context;
       } };
     } finally { disconnect(); }
+  }
+
+  function assertUpdatedSavedPreview(next: PreviewQueryResult): void {
+    const saved = savedRefresh.value;
+    if (!saved) return;
+    if (next.plan === saved.plan || saved.context && sameQueryScope(saved.context, next.context)
+      && hasOldSavedPreviewData({ plan: saved.plan, context: saved.context }, next, saved.evidence)) {
+      throw new MachReportError("edit", "本次读取仍返回旧预览，请重新读取报表。");
+    }
+  }
+  function markSavedPreviewUnavailable(previous: RenderPlan, evidence: SavedPreviewEvidence): boolean {
+    if (destroyed || plan.value !== previous) return false;
+    savedRefresh.value = { plan: previous, context: loadedContext.value, evidence };
+    stale.value = true;
+    return true;
   }
 
   function mergeExcelImportOptions(options?: ExcelImportOptions): ExcelImportOptions {
@@ -241,7 +272,9 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
     view.invalidate();
     stale.value = false;
     loadedKey = undefined;
+    loadedRequestParams = undefined;
     plan.value = next;
+    savedRefresh.value = undefined;
     loadedContext.value = null;
     loadedFetcher = null;
     diagnostics.reset();
@@ -298,6 +331,7 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
       reportError(error.message, "import", cause);
       throw error;
     } finally {
+      operation.finish("cancelled");
       unlink();
       if (seq === reloadSeq) importing.value = false;
       if (loadController === controller) loadController = null;
@@ -325,7 +359,7 @@ export function usePreviewSession({ source, policy, feedback, view, events, task
     loading.value = false; importing.value = false;
   }
   onScopeDispose(dispose);
-  return { plan, loading, importing, stale, loadedContext, importedResult, timing, reload, prepareLatest, importExcel, invalidate, clear, retainPrevious };
+  return { plan, loading, importing, stale, savedPreview, markSavedPreviewUnavailable, loadedContext, importedResult, timing, reload, prepareLatest, importExcel, invalidate, clear, retainPrevious };
 }
 
 function sameContext(ids: readonly string[], params: Readonly<Record<string, string>>, previous: { reportIds: readonly string[]; params: Readonly<Record<string, string>> }): boolean {

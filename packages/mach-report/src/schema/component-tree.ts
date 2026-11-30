@@ -45,16 +45,17 @@ export function componentTreeIssue(components: unknown[], path = "$.components",
     if (issue) return issue;
   }
 }
-export function renderTreeIssue(pages: unknown[], collection?: TreeCollection): TreeIssue | undefined {
+export function renderTreeIssue(pages: unknown[], collection?: TreeCollection, range = { start: 0, end: pages.length - 1 }): TreeIssue | undefined {
   const budget = { nodes: 0, collection };
-  for (const [index, page] of pages.entries()) {
+  for (let index = range.start; index <= range.end; index++) {
+    const page = pages[index];
     if (!object(page) || !Array.isArray(page.components)) { invalidContainer(budget, `$.pages.${index}.components`); continue; }
     const issue = componentTreeIssue(page.components, `$.pages.${index}.components`, budget);
     if (issue) return issue;
   }
 }
 /** Optional internal collection reuses this guarded traversal without skipping repeated-node budgets. */
-export function assertBoundedRenderTree(plan: { pages: unknown[] }, collection?: TreeCollection): void {
-  const issue = renderTreeIssue(plan.pages, collection);
+export function assertBoundedRenderTree(plan: { pages: unknown[] }, collection?: TreeCollection, range?: { start: number; end: number }): void {
+  const issue = renderTreeIssue(plan.pages, collection, range);
   if (issue) throw new TypeError(`${issue.path}: ${issue.message}`);
 }

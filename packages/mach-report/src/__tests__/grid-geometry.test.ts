@@ -133,4 +133,21 @@ describe("resolveGridLayout", () => {
     expect(layout.edges.filter((e) => e.kind === "h")).toHaveLength(0);
     expect(layout.edges.filter((e) => e.kind === "v")).toHaveLength(1);
   });
+
+  it("generates sparse axes and subtracts a large merged region without expanding its coordinates", () => {
+    const axes = 2000;
+    const rows = Array.from({ length: axes }, () => [{ text: "row" }]);
+    const grid: PlanGrid = { cells: rows, colWidthsMm: Array.from({ length: axes }, () => 1) };
+    const unmerged = resolveGridLayout(grid, axes, axes);
+    expect(unmerged.cells).toHaveLength(axes);
+    expect(unmerged.edges).toHaveLength(2 * (axes - 1));
+    expect(unmerged.edges[0]).toEqual({ kind: "v", pos: 1, from: 0, to: axes });
+    expect(unmerged.edges.at(-1)).toEqual({ kind: "h", pos: axes - 1, from: 0, to: axes });
+    grid.cells[0] = [{ text: "merged", colSpan: 1500, rowSpan: 1500 }];
+    const merged = resolveGridLayout(grid, axes, axes);
+    expect(merged.cells[1]).toMatchObject({ ri: 1, ci: 1500 });
+    expect(merged.edges[0]).toEqual({ kind: "v", pos: 1, from: 1500, to: axes });
+    expect(merged.edges[1499]).toEqual({ kind: "v", pos: 1500, from: 0, to: axes });
+    expect(merged.edges[1999]).toEqual({ kind: "h", pos: 1, from: 1500, to: axes });
+  });
 });

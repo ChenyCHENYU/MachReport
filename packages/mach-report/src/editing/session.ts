@@ -9,12 +9,13 @@ import { editFromContext, sourceChanged, type ReportCellEdit } from "./apply";
 import { applyReportEditResult, applyReportSourceMetadata } from "./result";
 import { reportCellEditKey, type ReportEditBatch, type ReportEditResult } from "./batch";
 import { ReportCellEditError, formatReportCellEdit } from "./value";
-import { createSessionRowResolver, sessionConcurrencyChanges, sourceDatasetKey, updateSessionRows, type ReportEditSessionPart, type SessionRow } from "./session-data";
+import { createSessionRowResolver, sourceDatasetKey, updateSessionRows, type ReportEditSessionPart, type SessionRow } from "./session-data";
 import { indexSessionContexts } from "./session-context";
 import { captureSessionGuard, snapshotSessionParts } from "./session-snapshot";
 import { reflowReportTemplate } from "./session-pagination";
 import { createLocalSessionReflow } from "./session-reflow";
 import { protectSessionCandidate } from "./session-candidate";
+import { applySessionReceipt, readEditReceipt, type EditReceipt } from "./session-receipt";
 
 export interface ReportPreparedEdit {
   /** Calculated preview; mutations are rejected before validation/commit. */
@@ -24,6 +25,8 @@ export interface ReportPreparedEdit {
   validate(options: ReportCandidateValidationOptions): readonly ReportValidationIssue[];
   /** Call after persistence. A stale or repeated commit fails instead of publishing mixed state. */
   commit(result?: void | ReportEditResult): RenderPlan;
+  /** Apply the accepted receipt and cooperatively reflow the report when its values affect layout. */
+  commitAsync?(result?: void | ReportEditResult): Promise<RenderPlan>;
 }
 export interface ReportEditPreparationOptions { signal?: AbortSignal; validation?: ReportCandidateValidationOptions }
 export interface ReportHistoryPreparation { batch: ReportEditBatch; prepared: ReportPreparedEdit; contexts: readonly ReportCellContext[] }
@@ -38,6 +41,9 @@ export interface ReportEditSessionRegistration {
   validationFormulas?: readonly (FormulaAdapter | undefined)[];
   rebuild(parts: readonly ReportEditSessionPart[], signal?: AbortSignal): Promise<RenderPlan>;
 }
+type OwnedRegistration = ReportEditSessionRegistration & {
+  rebuildSync?(parts: readonly ReportEditSessionPart[], signal?: AbortSignal): RenderPlan;
+};
 const sessions = new WeakMap<RenderPlan, ReportEditSession>();
 export function getReportEditSession(plan: RenderPlan): ReportEditSession | undefined { return sessions.get(plan); }
 function active(signal?: AbortSignal): void { if (signal?.aborted) { const error = new Error("报表重算已取消"); error.name = "AbortError"; throw error; } }
@@ -62,8 +68,9 @@ function changesFor(parts: readonly ReportEditSessionPart[], edits: readonly Rep
     if (!edit.source) throw new ReportCellEditError("missing");
     return resolve(edit.source).map((row) => {
       if (!Object.is(valueOf(row.row, edit.source!.field), edit.previousValue)) throw new ReportCellEditError("conflict");
-      if (row.binding.rowKey === edit.source!.field) throw new ReportCellEditError("readonly");
-      return { row, field: edit.source!.field, value: edit.value };
+      const field = edit.source!.field, binding = row.binding;
+      if (field === binding.rowKey || field === binding.revisionField || field === binding.sourceTokenField) throw new ReportCellEditError("readonly");
+      return { row, field, value: edit.value };
     });
   });
 }
@@ -72,33 +79,21 @@ function refreshContext(context: ReportCellContext, value: unknown, result?: voi
   next.cell = { ...context.cell, value: next.value, text: formatReportCellEdit(next, next.value) };
   return next;
 }
-function concurrencyParts(parts: readonly ReportEditSessionPart[], batch: ReportEditBatch, result?: void | ReportEditResult): ReportEditSessionPart[] {
-  if (!result || result.revision === undefined && result.sourceToken === undefined) return [...parts];
-  const datasets = new Set(batch.edits.flatMap((edit) => edit.source ? [sourceDatasetKey(edit.source)] : []));
-  return updateSessionRows(parts, sessionConcurrencyChanges(parts, datasets, result));
-}
-function rememberConcurrency(metadata: Map<string, ReportEditResult>, batch: ReportEditBatch, result: ReportEditResult): Set<string> {
-  const affected = new Set(batch.edits.map(edit => sourceDatasetKey(edit.source!)));
-  for (const key of affected) metadata.set(key, { ...metadata.get(key),
-    ...(result.revision !== undefined ? { revision: result.revision } : {}),
-    ...(result.sourceToken !== undefined ? { sourceToken: result.sourceToken } : {}) });
-  return affected;
-}
-
 /** Registers a bounded descriptor guard. Immutable strings are retained, never rescanned character by character. */
 export function registerReportEditSession(initial: RenderPlan, registration: ReportEditSessionRegistration): ReportEditSession {
   return registerOwnedReportEditSession(initial, registration);
 }
 /** Internal built-in pagination policy. Not re-exported by the public entry. */
-export function registerOwnedReportEditSession(initial: RenderPlan, registration: ReportEditSessionRegistration, pagination?: readonly (PaginateOptions | undefined)[]): ReportEditSession {
+export function registerOwnedReportEditSession(initial: RenderPlan, registration: OwnedRegistration, pagination?: readonly (PaginateOptions | undefined)[]): ReportEditSession {
   let sourceParts: readonly ReportEditSessionPart[] | undefined = registration.parts;
-  const rebuild = registration.rebuild;
+  const { rebuild, rebuildSync } = registration;
   const validationFormulas = [...(registration.validationFormulas ?? [])];
+  const opaqueFormulas = validationFormulas.some(Boolean);
   const local = pagination ? createLocalSessionReflow(initial, sourceParts, pagination) : undefined;
   let initialGuard: (() => boolean) | undefined = captureSessionGuard(sourceParts);
   let current = initial, parts: ReportEditSessionPart[] | undefined;
   const retainedContexts = new Map<string, ReportCellContext>();
-  const concurrency = new Map<string, ReportEditResult>();
+  let concurrency: ReadonlyMap<string, EditReceipt> = new Map();
   function baseline(plan: RenderPlan): ReportEditSessionPart[] {
     if (plan !== current) throw new ReportCellEditError("conflict");
     if (parts) return parts;
@@ -116,7 +111,7 @@ export function registerOwnedReportEditSession(initial: RenderPlan, registration
     const candidate = await local?.candidate(plan, batch.edits, options.signal); active(options.signal);
     const nextPlan = applyReportSourceMetadata(candidate?.plan ?? await rebuild(nextParts, options.signal), concurrency); active(options.signal);
     const protectedCandidate = protectSessionCandidate(nextPlan, pagination !== undefined);
-    let committed = false;
+    let committed = false, committing = false;
     let validationIssues: readonly ReportValidationIssue[] = [], warningPolicy: "allow" | "block" = "allow";
     let validationFailed = false;
     function validate(validation: ReportCandidateValidationOptions): readonly ReportValidationIssue[] {
@@ -128,30 +123,63 @@ export function registerOwnedReportEditSession(initial: RenderPlan, registration
       warningPolicy = validation.warningPolicy ?? "allow";
       return validationIssues;
     }
-    if (options.validation) validate(options.validation);
-    return { get plan() { return protectedCandidate.plan; }, get validationIssues() { return validationIssues; }, validate, commit(result) {
+    function checkCommit(): void {
       active(options.signal);
       if (committed || current !== plan) throw new ReportCellEditError("conflict");
       if (candidate && !candidate.unchanged()) throw new ReportCellEditError("conflict");
       protectedCandidate.assertUnchanged();
-      if (result?.conflicts?.length) throw new ReportCellEditError("conflict");
       if (validationFailed) throw new Error("候选规则校验未完成，不能提交");
       assertReportValidation(validationIssues, warningPolicy);
-      const committedParts = concurrencyParts(nextParts, batch, result), committedPlan = applyReportEditResult(nextPlan, batch, result);
-      if (result) {
-        const affected = rememberConcurrency(concurrency, batch, result);
-        for (const [key, context] of retainedContexts) if (affected.has(sourceDatasetKey(context.source!))) retainedContexts.set(key, refreshContext(context, context.value, result));
+    }
+    function receiptState(result: void | ReportEditResult, cooperative = false) {
+      const receipt = readEditReceipt(result);
+      checkCommit();
+      return { receipt, ...applySessionReceipt(nextParts, batch, concurrency, receipt, opaqueFormulas || cooperative && !rebuildSync) };
+    }
+    function publish(state: ReturnType<typeof receiptState>, rendered: RenderPlan): RenderPlan {
+      const committedPlan = state.rebuild ? applyReportSourceMetadata(rendered, state.metadata) : applyReportEditResult(rendered, batch, state.receipt);
+      if (state.receipt) {
+        const affected = new Set(batch.edits.map(edit => sourceDatasetKey(edit.source!)));
+        for (const [key, context] of retainedContexts) {
+          if (affected.has(sourceDatasetKey(context.source!))) retainedContexts.set(key, refreshContext(context, context.value, state.receipt));
+        }
       }
-      contexts.forEach((context, index) => retainedContexts.set(reportCellEditKey(context), refreshContext(context, batch.edits[index]!.value, result)));
-      committed = true; parts = committedParts; sourceParts = undefined; initialGuard = undefined; current = committedPlan; local?.publish(current); sessions.set(current, session); return current;
-    } };
+      contexts.forEach((context, index) => retainedContexts.set(reportCellEditKey(context), refreshContext(context, batch.edits[index]!.value, state.receipt)));
+      committed = true; parts = state.parts; concurrency = state.metadata; sourceParts = undefined; initialGuard = undefined;
+      current = committedPlan; local?.publish(current, !!candidate && !state.rebuild); sessions.set(current, session); return current;
+    }
+    function commit(result?: void | ReportEditResult): RenderPlan {
+      if (committing) throw new ReportCellEditError("conflict");
+      committing = true;
+      try {
+        const state = receiptState(result);
+        if (!state.rebuild) return publish(state, nextPlan);
+        if (!rebuildSync) throw new Error("自定义重算的保存回执需通过 commitAsync 更新报表");
+        const rendered = rebuildSync(state.parts, options.signal);
+        checkCommit();
+        return publish(state, rendered);
+      } finally { committing = false; }
+    }
+    async function commitAsync(result?: void | ReportEditResult): Promise<RenderPlan> {
+      if (committing) throw new ReportCellEditError("conflict");
+      committing = true;
+      try {
+        const state = receiptState(result, true);
+        if (!state.rebuild) return publish(state, nextPlan);
+        const rendered = await rebuild(state.parts, options.signal);
+        checkCommit();
+        return publish(state, rendered);
+      } finally { committing = false; }
+    }
+    if (options.validation) validate(options.validation);
+    return { get plan() { return protectedCandidate.plan; }, get validationIssues() { return validationIssues; }, validate, commit, commitAsync };
   }
   const session: ReportEditSession = {
     get plan() { return current; },
     async prepare(plan, batch, options) { const normalized = normalizedBatch(plan, batch); return prepare(plan, normalized.batch, normalized.contexts, options); },
     async prepareHistory(plan, edits, value, requestId, options) {
       if (!requestId.trim() || edits.length > 10_000) throw new ReportCellEditError("limit");
-      const base = baseline(plan), resolve = createSessionRowResolver(base), visible = indexSessionContexts(plan), seen = new Set<string>();
+      const base = baseline(plan), resolve = createSessionRowResolver(base), visible = indexSessionContexts(plan, edits), seen = new Set<string>();
       const contexts = edits.map((edit) => {
         if (!edit.source) throw new ReportCellEditError("missing");
         const key = reportCellEditKey(edit);
@@ -173,5 +201,10 @@ export function registerOwnedReportEditSession(initial: RenderPlan, registration
 /** Optional standalone entry; normal createReportSource/createLocalFetcher already register it. */
 export function createReportEditSession(options: { template: ReportTemplate; datasets: DatasetRows; pagination?: PaginateOptions }): ReportEditSession {
   const plan = paginateTemplate(options.template, options.datasets, options.pagination).plan;
-  return registerOwnedReportEditSession(plan, { validationFormulas: [options.pagination?.formula], parts: [{ template: options.template, datasets: options.datasets }], rebuild: (parts, signal) => reflowReportTemplate(parts[0]!.template, parts[0]!.datasets, { ...options.pagination, signal }) }, [options.pagination]);
+  return registerOwnedReportEditSession(plan, {
+    validationFormulas: [options.pagination?.formula],
+    parts: [{ template: options.template, datasets: options.datasets }],
+    rebuild: ([part], signal) => reflowReportTemplate(part!.template, part!.datasets, { ...options.pagination, signal }),
+    rebuildSync: ([part], signal) => paginateTemplate(part!.template, part!.datasets, { ...options.pagination, knownTotalPages: undefined, signal }).plan
+  }, [options.pagination]);
 }

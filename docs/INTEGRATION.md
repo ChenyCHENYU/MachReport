@@ -179,7 +179,9 @@ const editing = createProviderEditing(provider, {
 <MachReportPreview report-id="production" :params="query" :editable="editing" />
 ```
 
-单报表自动绑定最近成功查询的报表 ID、参数快照及 Provider 返回的 `revision / sourceToken`，成功保存后推进后续版本。尚未查询的表单输入不会影响保存上下文，页面可省去重复的 ID、参数和令牌接线。多报表及自有来源路由继续显式提供 `reportId / params` 或统一的 `saveBatch`，由该适配器完成来源映射和整批原子事务。已有 `reportId / params / expectedRevision / sourceToken` 值或 getter 接入继续兼容。
+单报表自动绑定最近成功查询的报表 ID、实际生效的参数及 Provider 返回的 `revision / sourceToken`，成功保存后推进后续版本。组合报表按出现位置捕获各自的参数，冲突重查沿用各自的日期、厂别及动态默认值，并验证重查范围。通过 `createReportSource` 或插件注册接入时，包内自动维护这些信息。
+
+组合报表仍由宿主选定保存路由。指定唯一的 `reportId` 后，适配器可直接复用对应查询参数。重复 ID 或多个独立写入来源可用显式 `params` 或统一的 `saveBatch` 描述路由和事务。已有 `reportId / params / expectedRevision / sourceToken` 值与 getter 继续兼容。
 
 保存冲突后整批本地意图保留。包内核对面板按原成功参数读取最新候选，逐项对照修改前、本地和最新值，未采用的候选保留在核对流程中。缺失、只读或身份有歧义的项只提供最新结果选项。采用后按最新 CAS 令牌重新走同一完整候选校验、计算和保存路径，失败仍可重读。搜索、100 项分页、暂停输入、关闭后焦点返回及待提交状态由包内统一处理，宿主可读取 `state.pendingLocalChanges` 并复用 `guardChanges`。完整语义见[冲突核对](CELL_EDITING.md#冲突核对与整批提交)。
 
@@ -284,13 +286,24 @@ document.querySelector("#report")!.replaceChildren(renderPlan(plan, document));
 | 原生 JS / TS、React、Node.js | 核心 `createReportSource` 与渲染 / 导出 API |
 | 后端已经返回 RenderPlan | 自定义 `PlanFetcher` |
 | 旧离线 / 本地用法 | `createLocalFetcher`，继续支持且能提供模板参数元数据 |
-| 首屏按需全局注册 | `/vue/async`，同一插件配置与注册语义 |
+| 首屏按需全局注册 | 从 `/vue/async` 导入插件与类型化配置函数 |
 
 优先级为组件 `fetcher` → 插件显式 `fetcher` → 插件 `reports`。同时配置后两者时显式 fetcher 优先，reports 不参与取数。两个 Vue 应用的数据源和配置互不共享。
 
 旧 `PlanFetcher({ reportIds, params }) → Promise<RenderPlan>` 无需修改；新增 `signal`、`onWarning` 和 `getParamDefs` 均可选。新查询及卸载会取消旧信号，旧函数忽略信号时仍由代际检查防止结果覆盖。数据源可以及时结束取消的调用，真实 HTTP 取消需要请求客户端消费该信号；同步分页无法在执行中途被抢占。
 
 配置支持字段继承：应用 defaults → preset → 路由叠加 → 组件 props。`messages`、`theme` 和同名 preset 保留未覆盖字段。普通及异步插件均遵守 `globalComponent=false`，不会覆盖宿主已注册的同名组件。
+
+异步全局注册的配置函数与插件使用同一入口。类型会从配置对象和报表定义推导。
+
+```ts
+import machReportPlugin, { defineMachReportConfig } from "@agile-team/mach-report/vue/async";
+
+app.use(machReportPlugin, {
+  reports,
+  config: defineMachReportConfig({ defaults: { showSettings: true } })
+});
+```
 
 PDF、XLSX、SQL 实现继续在独立子入口；`/vue` 重导出核心能力不会加载这些重依赖。异步插件的 `reports` 注册阶段不取数，首次查询才加载数据源实现。中文 PDF 字体需要由项目部署完整字库，示例子集仅供示例使用。
 

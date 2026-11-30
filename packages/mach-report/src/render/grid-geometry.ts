@@ -50,11 +50,42 @@ function resolveAxis(sizesMm: number[] | undefined, totalMm: number, count: numb
   }));
 }
 
+interface BlockedSpan { start: number; end: number }
+type BlockedEdges = Map<number, BlockedSpan[]>;
+
+/** Each merge removes one interval from each internal boundary it crosses. */
+function blockEdges(edges: BlockedEdges, first: number, end: number, span: BlockedSpan): void {
+  for (let boundary = first + 1; boundary < end; boundary++) {
+    const blocked = edges.get(boundary);
+    if (blocked) blocked.push(span);
+    else edges.set(boundary, [span]);
+  }
+}
+
+function appendEdges(edges: GridEdge[], kind: GridEdge["kind"], boundaries: number, along: number,
+  position: (index: number) => number, alongPosition: (index: number) => number, blocked: BlockedEdges): void {
+  if (!along) return;
+  for (let boundary = 1; boundary < boundaries; boundary++) {
+    const spans = blocked.get(boundary);
+    if (!spans) {
+      edges.push({ kind, pos: position(boundary), from: alongPosition(0), to: alongPosition(along) });
+      continue;
+    }
+    spans.sort((a, b) => a.start - b.start);
+    let next = 0;
+    for (const { start, end } of spans) {
+      if (start > next) edges.push({ kind, pos: position(boundary), from: alongPosition(next), to: alongPosition(start) });
+      next = Math.max(next, end);
+    }
+    if (next < along) edges.push({ kind, pos: position(boundary), from: alongPosition(next), to: alongPosition(along) });
+  }
+}
+
 /**
  * 网格几何统一解析（DOM/Canvas/PDF 三后端共用，单位真相源）：
  * - 列宽：优先 colWidthsMm（等比缩放至组件宽），否则按列数均分
  * - 行高：优先 rowHeightsMm（等比缩放至组件高），否则按行数均分
- * - colSpan/rowSpan：占位矩阵展开，跨度取起止行列差；越界收敛到网格内
+ * - colSpan/rowSpan：按列保留占用终止行，跨度取起止行列差；越界收敛到网格内
  * - 行内 null/undefined 单元格视为占 1 列的空单元格（与 DOM 表格行为一致）
  * - edges：内部网格线段，跳过被 span 跨越的边界（合并单元格中间无线）
  * 产出为组件左上角顶点原点的 mm 坐标，各后端自行换算 px/pt。
@@ -86,38 +117,25 @@ export function resolveGridLayout(
         ? heights[heights.length - 1]!.pos + heights[heights.length - 1]!.size
         : heights[ri]!.pos;
 
-  const occupied = new Set<string>();
-  const key = (r: number, c: number) => `${r}:${c}`;
+  const occupiedUntil = new Array<number>(colCount).fill(0);
   const cells: GridCellBox[] = [];
-
-  // 被跨度抑制的边界：vBridge 列边界 c 在行区间 [r1,r2) 内不画线；hBridge 行边界 r 在列区间 [c1,c2) 内不画线
-  const vBridge = new Set<string>();
-  const hBridge = new Set<string>();
-  const vKey = (c: number, r: number) => `v${c}:${r}`;
-  const hKey = (r: number, c: number) => `h${r}:${c}`;
+  const vertical: BlockedEdges = new Map(), horizontal: BlockedEdges = new Map();
 
   rowsRaw.forEach((row, ri) => {
     if (!Array.isArray(row)) return;
     let ci = 0;
     for (const cell of row) {
-      while (ci < colCount && occupied.has(key(ri, ci))) ci++;
+      while (ci < colCount && occupiedUntil[ci]! > ri) ci++;
       if (ci >= colCount) break;
       const colSpan = Math.max(1, Math.min(cell?.colSpan ?? 1, colCount - ci));
       const rowSpan = Math.max(1, cell?.rowSpan ?? 1);
       const rowEnd = Math.min(rowCount, ri + rowSpan);
       const colEnd = Math.min(colCount, ci + colSpan);
-      for (let dr = ri; dr < rowEnd; dr++) {
-        for (let dc = ci; dc < colEnd; dc++) {
-          occupied.add(key(dr, dc));
-        }
+      if (rowEnd > ri + 1) {
+        for (let column = ci; column < colEnd; column++) occupiedUntil[column] = Math.max(occupiedUntil[column]!, rowEnd);
+        blockEdges(horizontal, ri, rowEnd, { start: ci, end: colEnd });
       }
-      // 跨度内部边界登记为"桥"（该区间不画分隔线）
-      for (let c = ci + 1; c < colEnd; c++) {
-        for (let r = ri; r < rowEnd; r++) vBridge.add(vKey(c, r));
-      }
-      for (let r = ri + 1; r < rowEnd; r++) {
-        for (let c = ci; c < colEnd; c++) hBridge.add(hKey(r, c));
-      }
+      if (colEnd > ci + 1) blockEdges(vertical, ci, colEnd, { start: ri, end: rowEnd });
       const xMm = colPos(ci);
       const yMm = rowPos(ri);
       cells.push({
@@ -133,32 +151,9 @@ export function resolveGridLayout(
     }
   });
 
-  // 由占用矩阵直接推导边界（未被任何单元格覆盖的位置同样视为有线，保持闭合）
+  // Subtract the merged spans; even unspecified cells retain the grid's default lines.
   const edges: GridEdge[] = [];
-  // 垂直内线：列边界 c ∈ [1, colCount-1]，逐行扫描可画区间后合并
-  for (let c = 1; c < colCount; c++) {
-    let runStart = -1;
-    for (let r = 0; r <= rowCount; r++) {
-      const open = r < rowCount && !vBridge.has(vKey(c, r));
-      if (open && runStart < 0) runStart = r;
-      if (!open && runStart >= 0) {
-        edges.push({ kind: "v", pos: colPos(c), from: rowPos(runStart), to: rowPos(r) });
-        runStart = -1;
-      }
-    }
-  }
-  // 水平内线：行边界 r ∈ [1, rowCount-1]
-  for (let r = 1; r < rowCount; r++) {
-    let runStart = -1;
-    for (let c = 0; c <= colCount; c++) {
-      const open = c < colCount && !hBridge.has(hKey(r, c));
-      if (open && runStart < 0) runStart = c;
-      if (!open && runStart >= 0) {
-        edges.push({ kind: "h", pos: rowPos(r), from: colPos(runStart), to: colPos(c) });
-        runStart = -1;
-      }
-    }
-  }
-
+  appendEdges(edges, "v", colCount, rowCount, colPos, rowPos, vertical);
+  appendEdges(edges, "h", rowCount, colCount, rowPos, colPos, horizontal);
   return { columns: widths, rows: heights, cells, edges };
 }

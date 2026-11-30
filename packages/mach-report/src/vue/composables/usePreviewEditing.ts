@@ -8,11 +8,16 @@ import { useCellSelection } from "./useCellSelection";
 import { useDiscardGuard } from "./useDiscardGuard";
 import { useCellEditingStatus } from "./useCellEditingStatus";
 import { createSelectionIndex } from "./selection-index";
+import type { usePreviewGridSemantics } from "./preview-grid-semantics";
+import type { SavedPreviewEvidence } from "./saved-preview-freshness";
 
 /** The editor, selection and discard decision share one transaction boundary. */
 export function usePreviewEditing(host: {
   plan: Ref<RenderPlan | null>;
   root: Ref<HTMLElement | null>;
+  viewport?: Ref<HTMLElement | null>;
+  currentPage?(): number;
+  gridSemantics?: ReturnType<typeof usePreviewGridSemantics>;
   options: Readonly<Ref<boolean | ReportEditingOptions>>;
   query?(): Readonly<ReportEditQueryContext> | null;
   selectionEnabled(): boolean;
@@ -20,10 +25,11 @@ export function usePreviewEditing(host: {
   messages(): MachReportMessages;
   guard: { enabled(): boolean; reportIds(): readonly string[]; hook(): ReportBeforeDiscard | undefined; error(cause: unknown): void };
   gotoPage(page: number): void;
-  ensureVisible?(address: ReportCellAddress): void;
+  ensureVisible?(address: ReportCellAddress): boolean | void;
   located?(address: ReportCellAddress, source: "cell" | "field"): void;
   changed(edit: ReportCellEdit): void;
   failed(message: string, cause: unknown): void;
+  savedPreviewUnavailable?(plan: RenderPlan, evidence: SavedPreviewEvidence, cause?: unknown): void;
 }): { editing: ReturnType<typeof useCellEditing>; cells: ReturnType<typeof useCellSelection>; cellStatus: ReturnType<typeof useCellEditingStatus>; discard: ReturnType<typeof useDiscardGuard>; confirmDiscard(reason?: ReportDiscardReason): Promise<boolean> } {
   const attempted = shallowRef<ReportCellAddress | null>(null);
   let indexedPlan: RenderPlan | null = null, publication: ReturnType<typeof createSelectionIndex> | undefined;
@@ -51,12 +57,13 @@ export function usePreviewEditing(host: {
     blocked: () => host.busy() || discard.pending.value,
     label: () => host.messages().editCell ?? "编辑单元格", errorMessage,
     suspendBlur: () => discard.request.value !== null,
-    onChange: host.changed, onError: host.failed,
+    onChange: host.changed, onError: host.failed, onSavedPreviewUnavailable: host.savedPreviewUnavailable,
     onInspect: address => { attempted.value = address; },
-    onNavigate: (address, key, backwards) => cells.navigate(address, key, backwards)
+    prepareNavigation: (address, key, backwards) => cells.prepareEditorNavigation(address, key, backwards)
   });
   const cells = useCellSelection({
-    plan: host.plan, root: host.root, enabled: host.selectionEnabled, editable: () => !!host.options.value,
+    plan: host.plan, root: host.root, viewport: host.viewport, currentPage: host.currentPage, gridSemantics: host.gridSemantics,
+    enabled: host.selectionEnabled, editable: () => !!host.options.value,
     publicationIndex,
     busy: () => host.busy() || editing.saving.value || discard.pending.value,
     differences: () => editing.differences.value,

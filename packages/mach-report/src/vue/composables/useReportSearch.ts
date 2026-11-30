@@ -1,6 +1,6 @@
 import { computed, onScopeDispose, ref, shallowRef, unref, watch, type Ref } from "vue";
 import { createPageWindowIndex } from "../../render/page-window-index";
-import type { RenderPlan } from "@agile-team/mach-report";
+import type { PlanPage, RenderPlan } from "@agile-team/mach-report";
 import { pageTexts, type PlanTextTarget } from "./plan-texts";
 import { scanTextMatches } from "./text-matches";
 import { createSearchTargetIndex, locateSearchTarget } from "./search-target-index";
@@ -50,13 +50,20 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
   const query = ref("");
   const matchIndex = ref(0);
   const matchCount = ref(0);
-  const searching = ref(false);
+  const scanning = ref(false), locating = ref(false);
+  const searching = computed(() => scanning.value || locating.value);
   const navigationVersion = ref(0);
   // 每个命中页只保存一次累计数量；百万次重复文本命中也不创建百万个页号。
   let matches: { pageIndex: number; cumulative: number }[] = [];
   let targets = createSearchTargetIndex();
   const resolved = shallowRef<{ index: number; target: ReportSearchTarget } | null>(null);
   let stopLookup: (() => void) | undefined, lookupGeneration = 0;
+  function stopLocating(): void {
+    lookupGeneration++;
+    stopLookup?.();
+    stopLookup = undefined;
+    locating.value = false;
+  }
   const activeMatch = computed(() => {
     if (matchCount.value === 0 || resolved.value?.index !== matchIndex.value) return null;
     const target = matchIndex.value;
@@ -73,8 +80,8 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
     return { pageIndex: match.pageIndex, occurrence, target: resolved.value.target };
   });
   function resolveTarget(): void {
-    stopLookup?.(); stopLookup = undefined;
-    const token = ++lookupGeneration, index = matchIndex.value;
+    stopLocating();
+    const token = lookupGeneration, index = matchIndex.value;
     resolved.value = null;
     const current = plan.value;
     if (!current || !matchCount.value) return;
@@ -82,24 +89,36 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
     if (known) { resolved.value = { index, target: known.target }; return; }
     const page = matches.findIndex(item => item.cumulative > index);
     if (page < 0) return;
-    const occurrence = index - (matches[page - 1]?.cumulative ?? 0), pageIndex = matches[page]!.pageIndex;
-    stopLookup = locateSearchTarget(current, pageIndex, occurrence, query.value.trim().toLowerCase(), target => {
-      if (token !== lookupGeneration || plan.value !== current || !target) return;
-      resolved.value = { index, target }; gotoPage(pageIndex + 1);
+    const pageIndex = matches[page]!.pageIndex;
+    const bookmark = targets.bookmarks.find(index, pageIndex);
+    const occurrence = index - (bookmark?.start ?? matches[page - 1]?.cumulative ?? 0);
+    locating.value = true;
+    stopLookup = locateSearchTarget(current, pageIndex, occurrence, query.value.trim().toLowerCase(), bookmark?.position, target => {
+      if (token !== lookupGeneration || plan.value !== current) return;
+      stopLookup = undefined;
+      locating.value = false;
+      if (!target || token !== lookupGeneration) return;
+      resolved.value = { index, target };
+      if (token === lookupGeneration) gotoPage(pageIndex + 1);
     });
   }
   watch([matchIndex, matchCount], resolveTarget, { flush: "sync" });
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let generation = 0;
+  let paused: "scan" | "lookup" | undefined;
 
-  function cancel(): void {
+  function stopScanning(): void {
     generation++;
-    lookupGeneration++; stopLookup?.(); stopLookup = undefined; resolved.value = null;
     if (debounceTimer) clearTimeout(debounceTimer);
     if (scanTimer) clearTimeout(scanTimer);
     debounceTimer = scanTimer = null;
-    searching.value = false;
+    scanning.value = false;
+  }
+
+  function cancel(): void {
+    paused = undefined;
+    stopScanning(); stopLocating(); resolved.value = null;
   }
 
   function search(input: string): void {
@@ -108,11 +127,11 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
     matchCount.value = 0;
     matches = [];
     targets = createSearchTargetIndex();
-    searching.value = false;
+    scanning.value = false;
     const q = input.trim().toLowerCase();
     const current = plan.value;
     if (!q || !current) return;
-    searching.value = true;
+    scanning.value = true;
     const seq = generation;
     const texts = pageTexts(current);
     const nextMatches: typeof matches = [];
@@ -128,10 +147,12 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
         if (next.done) {
           matches = nextMatches;
           matchCount.value = count;
-          searching.value = false;
-          if (matches[0]) gotoPage(matches[0].pageIndex + 1);
+          scanning.value = false;
+          const first = matches[0];
+          if (first && seq === generation) gotoPage(first.pageIndex + 1);
           return;
         }
+        if (next.value.position) targets.bookmarks.record(next.value.pageIndex, count, next.value.position);
         const occurrences = scanTextMatches(next.value.text, q);
         targets.record(next.value.pageIndex, next.value.target, occurrences, count);
         if (occurrences > 0) {
@@ -158,7 +179,7 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
       search("");
       return;
     }
-    searching.value = true;
+    scanning.value = true;
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       search(input);
@@ -167,11 +188,25 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
 
   function onNav(dir: 1 | -1): void {
     const total = matchCount.value;
-    if (total === 0 || searching.value) return;
+    if (total === 0 || scanning.value) return;
     navigationVersion.value++;
     matchIndex.value = (matchIndex.value + dir + total) % total;
     const target = activeMatch.value;
     if (target) gotoPage(target.pageIndex + 1);
+  }
+
+  function toggle(): void {
+    if (visible.value) {
+      paused = scanning.value ? "scan" : locating.value ? "lookup" : undefined;
+      visible.value = false;
+      stopScanning(); stopLocating();
+      return;
+    }
+    visible.value = true;
+    const resume = paused;
+    paused = undefined;
+    if (resume === "scan") search(query.value);
+    else if (resume === "lookup") resolveTarget();
   }
 
   function reset(): void {
@@ -186,7 +221,7 @@ export function useReportSearch(options: ReportSearchOptions): ReportSearchState
 
   return {
     visible, query, matchIndex, matchCount, activeMatch, searching, navigationVersion,
-    toggle: () => { visible.value = !visible.value; },
+    toggle,
     onInput, onNav,
     apply: (pageEl) => { if (query.value.trim()) highlight(pageEl, query.value.trim()); },
     clear: (pageEl) => { clearHighlights(pageEl); },
@@ -239,7 +274,7 @@ export function useDebugPanel(debug: Ref<boolean>, stats: {
 export function useThumbs(plan: Ref<RenderPlan | null>, opts: {
   thumbsRoot: Ref<HTMLElement | null>;
   visible: Ref<boolean>;
-  renderThumbCanvas: (pageIndex: number) => HTMLCanvasElement | null;
+  renderThumbCanvas: (page: PlanPage, owner: Document) => HTMLCanvasElement | null;
 }) {
   const { thumbsRoot, visible, renderThumbCanvas } = opts;
   const scrollTop = ref(0);
@@ -258,6 +293,7 @@ export function useThumbs(plan: Ref<RenderPlan | null>, opts: {
   let renderRaf = 0;
   let scrollRaf = 0;
   let destroyed = false;
+  const renderedPages = new WeakMap<HTMLElement, PlanPage>();
 
   function refresh(): void {
     const root = thumbsRoot.value;
@@ -281,26 +317,35 @@ export function useThumbs(plan: Ref<RenderPlan | null>, opts: {
     renderRaf = 0;
     if (destroyed || !visible.value || !plan.value || !thumbsRoot.value) return;
     refresh();
-    const indexes = visibleThumbs.value;
     const current = plan.value;
     const root = thumbsRoot.value;
+    const pending: Array<{ page: PlanPage; box: HTMLElement }> = [];
+    for (const { index } of visibleThumbs.value) {
+      const page = current.pages[index];
+      const box = root.querySelector<HTMLElement>(`[data-thumb="${index + 1}"]`);
+      if (!page || !box || renderedPages.get(box) === page && box.childElementCount) continue;
+      box.replaceChildren();
+      renderedPages.delete(box);
+      pending.push({ page, box });
+    }
+    if (!pending.length) return;
     let cursor = 0;
     function renderBatch(): void {
       renderRaf = 0;
       if (destroyed || !visible.value || plan.value !== current || thumbsRoot.value !== root) return;
       // 每帧至多两个小画布，避免打开侧栏时集中阻塞正文交互。
-      for (let rendered = 0; cursor < indexes.length && rendered < 2; rendered++, cursor++) {
-        const index = indexes[cursor]!.index;
-        const box = root.querySelector<HTMLElement>(`[data-thumb="${index + 1}"]`);
-        if (!box || box.childElementCount > 0) continue;
-        const canvas = renderThumbCanvas(index);
+      for (let rendered = 0; cursor < pending.length && rendered < 2; rendered++, cursor++) {
+        const { page, box } = pending[cursor]!;
+        if (!root.contains(box)) continue;
+        const canvas = renderThumbCanvas(page, box.ownerDocument);
         if (!canvas) continue;
         canvas.style.width = "100%";
         canvas.style.height = "100%";
         canvas.style.display = "block";
         box.appendChild(canvas);
+        renderedPages.set(box, page);
       }
-      if (cursor < indexes.length) renderRaf = requestAnimationFrame(renderBatch);
+      if (cursor < pending.length) renderRaf = requestAnimationFrame(renderBatch);
     }
     renderRaf = requestAnimationFrame(renderBatch);
   }

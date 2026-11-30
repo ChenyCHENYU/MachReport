@@ -2,15 +2,16 @@ import { resolveGridCellStyle } from "./cell-style";
 import { dataBarBox } from "./data-bar";
 import { drawTextBlock } from "./canvas-text";
 import { drawCanvasRichText } from "./canvas-rich-text";
-import { outputCheckpoint } from "../output/progress";
+import { createOutputScheduler, outputCheckpoint } from "../output/progress";
 import type { PlanComponent, PlanPage, PlanGrid, RenderPlan } from "../schema/render-plan";
 import { isImageBackedComponent, isRichText } from "../schema/render-plan";
-import { OutputFidelityError, reportOutputDiagnostics, type OutputDiagnostic, type OutputDiagnosticOptions } from "../output/capabilities";
+import { OutputFidelityError, collectOutputDiagnostics, type OutputDiagnostic, type OutputDiagnosticOptions } from "../output/capabilities";
 import { notifyOutputDiagnostic } from "../output/diagnostic-notification";
 import { resolvePlanAssets, type AssetRenderOptions } from "../output/assets";
+import { outputPageRange } from "../output/page-range";
 import { drawCanvasImage, loadCanvasImage, loadPageImages, pageImageComponents, throwIfAborted, type CanvasImageLoader } from "./canvas-images";
 import { resolveGridLayout, type GridLayout } from "./grid-geometry";
-import { resolveGridStrokes } from "./grid-strokes";
+import { resolveGridStrokes, type GridStroke } from "./grid-strokes";
 import { wrapText, type TextMeasurer } from "../layout/textwrap";
 import { heuristicMeasurer } from "../layout/textwrap";
 import { ptToPx } from "../units";
@@ -25,7 +26,8 @@ import {
   resolveStroke,
   resolveTextColor
 } from "./style";
-import { computePageWindow } from "./window";
+import { createPageWindowIndex } from "./page-window-index";
+import type { PageWindow } from "./window";
 
 export interface CanvasRenderOptions extends OutputDiagnosticOptions {
   /** 设备像素比，默认取运行环境 devicePixelRatio */
@@ -70,8 +72,8 @@ function canvasPixelSize(page: PlanPage, dpr: number, dpi: number, maximum = 64_
   return { width, height };
 }
 
-function createPageCanvas(page: PlanPage, dpr: number, dpi: number, maximum?: number): Ctx2D {
-  const canvas = document.createElement("canvas");
+function createPageCanvas(page: PlanPage, dpr: number, dpi: number, maximum?: number, owner: Document = document): Ctx2D {
+  const canvas = owner.createElement("canvas");
   const { widthPx: w, heightPx: h } = measurePageSizePx(page, dpi);
   const pixels = canvasPixelSize(page, dpr, dpi, maximum);
   canvas.width = pixels.width;
@@ -80,6 +82,7 @@ function createPageCanvas(page: PlanPage, dpr: number, dpi: number, maximum?: nu
   canvas.style.height = `${h}px`;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
+    canvas.width = 0; canvas.height = 0;
     throw new Error("当前环境不支持 Canvas 2D（测试需真浏览器，见 e2e/canvas.spec.ts）");
   }
   ctx.scale(dpr, dpr);
@@ -96,26 +99,25 @@ export function planFontSizePx(
   return resolveFontSize(style, dpi).fontSizePx;
 }
 
-function drawGridBorders(
-  ctx: CanvasRenderingContext2D,
-  layout: GridLayout,
-  comp: PlanComponent,
-  x: number, y: number,
-  pxPerMm: number, dpi: number
-): void {
-  for (const edge of resolveGridStrokes(layout, comp)) {
-    ctx.strokeStyle = edge.color;
-    ctx.lineWidth = ptToPx(edge.widthPt, dpi);
-    ctx.beginPath();
-    if (edge.kind === "v") {
-      ctx.moveTo(x + edge.pos * pxPerMm, y + edge.from * pxPerMm);
-      ctx.lineTo(x + edge.pos * pxPerMm, y + edge.to * pxPerMm);
-    } else {
-      ctx.moveTo(x + edge.from * pxPerMm, y + edge.pos * pxPerMm);
-      ctx.lineTo(x + edge.to * pxPerMm, y + edge.pos * pxPerMm);
-    }
-    ctx.stroke();
+function drawGridStroke(ctx: CanvasRenderingContext2D, edge: GridStroke, x: number, y: number, pxPerMm: number, dpi: number): void {
+  ctx.strokeStyle = edge.color;
+  ctx.lineWidth = ptToPx(edge.widthPt, dpi);
+  ctx.beginPath();
+  if (edge.kind === "v") {
+    ctx.moveTo(x + edge.pos * pxPerMm, y + edge.from * pxPerMm);
+    ctx.lineTo(x + edge.pos * pxPerMm, y + edge.to * pxPerMm);
+  } else {
+    ctx.moveTo(x + edge.from * pxPerMm, y + edge.pos * pxPerMm);
+    ctx.lineTo(x + edge.to * pxPerMm, y + edge.pos * pxPerMm);
   }
+  ctx.stroke();
+}
+
+function drawGridBackground(ctx: CanvasRenderingContext2D, box: GridLayout["cells"][number], comp: PlanComponent, x: number, y: number, pxPerMm: number): void {
+  const background = box.cell.style?.backgroundColor ?? comp.style?.backgroundColor;
+  if (!background) return;
+  ctx.fillStyle = background;
+  ctx.fillRect(x + box.xMm * pxPerMm, y + box.yMm * pxPerMm, box.widthMm * pxPerMm, box.heightMm * pxPerMm);
 }
 
 function drawRectangleBorder(
@@ -142,41 +144,42 @@ function drawGrid(
   images?: Map<string, CanvasImageSource>
 ): void {
   const layout = resolveGridLayout(grid, w / pxPerMm, h / pxPerMm);
-  for (const box of layout.cells) {
-    const bg = box.cell.style?.backgroundColor ?? comp.style?.backgroundColor;
-    if (bg) {
-      ctx.fillStyle = bg;
-      ctx.fillRect(x + box.xMm * pxPerMm, y + box.yMm * pxPerMm, box.widthMm * pxPerMm, box.heightMm * pxPerMm);
-    }
-
-  }
-  drawGridBorders(ctx, layout, comp, x, y, pxPerMm, dpi);
+  for (const box of layout.cells) drawGridBackground(ctx, box, comp, x, y, pxPerMm);
+  for (const edge of resolveGridStrokes(layout, comp)) drawGridStroke(ctx, edge, x, y, pxPerMm, dpi);
   for (const box of layout.cells) drawCanvasGridCell(ctx, box, comp, x, y, pxPerMm, dpi, fontFamily, measurer, images);
 }
-function drawCanvasGridCell(ctx: CanvasRenderingContext2D, box: GridLayout["cells"][number], comp: PlanComponent, x: number, y: number, pxPerMm: number, dpi: number, fontFamily: string, measurer: TextMeasurer, images?: Map<string, CanvasImageSource>): void {
+/** Draw cell text and leave its clip active for nested components. */
+function beginCanvasGridCell(ctx: CanvasRenderingContext2D, box: GridLayout["cells"][number], comp: PlanComponent, x: number, y: number, pxPerMm: number, dpi: number, fontFamily: string, measurer: TextMeasurer) {
   const paddingMm = comp.grid?.paddingMm ?? 0.5;
-    const text = box.cell.text ?? "";
+  const style = resolveGridCellStyle(comp.style, box.cell), font = resolveFontSize(style, dpi);
+  const indentMm = box.cell.indentMm ?? 0;
+  const contentWidthMm = Math.max(0, box.widthMm - 2 * paddingMm - indentMm);
+  const lines = wrapText(box.cell.text ?? "", contentWidthMm, { fontSizePt: font.fontSizePt, bold: style.bold, italic: style.italic, fontFamily: style.fontFamily ?? fontFamily, letterSpacingPt: style.letterSpacing }, measurer).join("\n");
+  const childBox = { x: x + (box.xMm + paddingMm + indentMm) * pxPerMm, y: y + (box.yMm + paddingMm) * pxPerMm, width: contentWidthMm * pxPerMm, height: Math.max(0, box.heightMm - 2 * paddingMm) * pxPerMm };
+  ctx.save(); ctx.beginPath(); ctx.rect(childBox.x, childBox.y, childBox.width, childBox.height); ctx.clip();
+  if (box.cell.richParagraphs?.length) drawCanvasRichText(ctx, { ...comp, kind: "text", richParagraphs: box.cell.richParagraphs, style: { verticalAlign: "middle", ...style } }, childBox, dpi, fontFamily);
+  else drawTextBlock(ctx, {
+    text: lines, fontSizePx: font.fontSizePx,
+    bold: style.bold ?? false, italic: style.italic, underline: style.underline,
+    color: resolveTextColor(style, DEFAULT_TEXT_COLOR),
+    align: style.align ?? "left", lineHeight: resolveLineHeight(style), letterSpacingPx: ptToPx(style.letterSpacing ?? 0, dpi)
+  }, childBox.x, childBox.y, childBox.width, childBox.height, style.fontFamily ?? fontFamily, style.verticalAlign ?? "middle");
+  return childBox;
+}
 
-    const style = resolveGridCellStyle(comp.style, box.cell);
-    const font = resolveFontSize(style, dpi);
-    const indentMm = box.cell.indentMm ?? 0;
-    const contentWidthMm = Math.max(0, box.widthMm - 2 * paddingMm - indentMm);
-    const lines = wrapText(text, contentWidthMm, { fontSizePt: font.fontSizePt, bold: style.bold, italic: style.italic, fontFamily: style.fontFamily ?? fontFamily, letterSpacingPt: style.letterSpacing }, measurer).join("\n");
-    const childBox = { x: x + (box.xMm + paddingMm + indentMm) * pxPerMm, y: y + (box.yMm + paddingMm) * pxPerMm, width: contentWidthMm * pxPerMm, height: Math.max(0, box.heightMm - 2 * paddingMm) * pxPerMm };
-    ctx.save(); ctx.beginPath(); ctx.rect(childBox.x, childBox.y, childBox.width, childBox.height); ctx.clip();
-    if (box.cell.richParagraphs?.length) drawCanvasRichText(ctx, { ...comp, kind: "text", richParagraphs: box.cell.richParagraphs, style: { verticalAlign: "middle", ...style } }, childBox, dpi, fontFamily);
-    else drawTextBlock(ctx, {
-      text: lines, fontSizePx: font.fontSizePx,
-      bold: style.bold ?? false, italic: style.italic, underline: style.underline,
-      color: resolveTextColor(style, DEFAULT_TEXT_COLOR),
-      align: style.align ?? "left", lineHeight: resolveLineHeight(style), letterSpacingPx: ptToPx(style.letterSpacing ?? 0, dpi)
-    }, x + (box.xMm + paddingMm + indentMm) * pxPerMm, y + (box.yMm + paddingMm) * pxPerMm,
-    contentWidthMm * pxPerMm, Math.max(0, box.heightMm - 2 * paddingMm) * pxPerMm,
-    style.fontFamily ?? fontFamily, style.verticalAlign ?? "middle");
-    for (const child of box.cell.children ?? []) drawComponent(ctx, { ...child, leftMm: child.leftMm + childBox.x / pxPerMm, topMm: child.topMm + childBox.y / pxPerMm }, pxPerMm, dpi, fontFamily, measurer, images);
-    ctx.restore();
-    const bar = dataBarBox(box.cell.dataBar, box.widthMm, box.heightMm, paddingMm);
-    if (bar) { ctx.save(); ctx.globalAlpha *= .35; ctx.fillStyle = bar.color; ctx.fillRect(x + (box.xMm + bar.x) * pxPerMm, y + (box.yMm + bar.y) * pxPerMm, bar.width * pxPerMm, bar.height * pxPerMm); ctx.restore(); }
+function drawCanvasCellBar(ctx: CanvasRenderingContext2D, comp: PlanComponent, box: GridLayout["cells"][number], x: number, y: number, pxPerMm: number): void {
+  const bar = dataBarBox(box.cell.dataBar, box.widthMm, box.heightMm, comp.grid?.paddingMm ?? 0.5);
+  if (!bar) return;
+  ctx.save(); ctx.globalAlpha *= .35; ctx.fillStyle = bar.color;
+  ctx.fillRect(x + (box.xMm + bar.x) * pxPerMm, y + (box.yMm + bar.y) * pxPerMm, bar.width * pxPerMm, bar.height * pxPerMm);
+  ctx.restore();
+}
+
+function drawCanvasGridCell(ctx: CanvasRenderingContext2D, box: GridLayout["cells"][number], comp: PlanComponent, x: number, y: number, pxPerMm: number, dpi: number, fontFamily: string, measurer: TextMeasurer, images?: Map<string, CanvasImageSource>): void {
+  const childBox = beginCanvasGridCell(ctx, box, comp, x, y, pxPerMm, dpi, fontFamily, measurer);
+  for (const child of box.cell.children ?? []) drawComponent(ctx, { ...child, leftMm: child.leftMm + childBox.x / pxPerMm, topMm: child.topMm + childBox.y / pxPerMm }, pxPerMm, dpi, fontFamily, measurer, images);
+  ctx.restore();
+  drawCanvasCellBar(ctx, comp, box, x, y, pxPerMm);
 }
 
 function drawTextComponent(
@@ -273,6 +276,77 @@ function drawComponent(
   }
 }
 
+interface CanvasPaint {
+  ctx: CanvasRenderingContext2D;
+  dpi: number;
+  pxPerMm: number;
+  fontFamily: string;
+  measurer: TextMeasurer;
+  images: Map<string, CanvasImageSource>;
+}
+const PAINT_CHECK_INTERVAL = 64;
+
+function densePaint(components: readonly PlanComponent[], budget = { units: 2048 }): boolean {
+  for (const component of components) {
+    if (--budget.units <= 0) return true;
+    for (const row of component.grid?.cells ?? []) {
+      budget.units -= row.length;
+      if (budget.units <= 0) return true;
+      for (const cell of row) if (cell?.children && densePaint(cell.children, budget)) return true;
+    }
+  }
+  return false;
+}
+
+function* paintGridCell(paint: CanvasPaint, comp: PlanComponent, box: GridLayout["cells"][number], x: number, y: number): Generator<number> {
+  const { ctx, pxPerMm, dpi, fontFamily, measurer } = paint;
+  const origin = beginCanvasGridCell(ctx, box, comp, x, y, pxPerMm, dpi, fontFamily, measurer);
+  try {
+    for (const child of box.cell.children ?? []) {
+      yield* paintComponent(paint, { ...child, leftMm: child.leftMm + origin.x / pxPerMm, topMm: child.topMm + origin.y / pxPerMm });
+    }
+  } finally { ctx.restore(); }
+  drawCanvasCellBar(ctx, comp, box, x, y, pxPerMm);
+}
+
+function* paintComponent(paint: CanvasPaint, comp: PlanComponent): Generator<number> {
+  const { ctx, dpi, pxPerMm, fontFamily, measurer, images } = paint;
+  if (!comp.grid || isImageBackedComponent(comp)) {
+    drawComponent(ctx, comp, pxPerMm, dpi, fontFamily, measurer, images);
+    yield 1;
+    return;
+  }
+  const x = comp.leftMm * pxPerMm, y = comp.topMm * pxPerMm;
+  const layout = resolveGridLayout(comp.grid, (comp.widthMm * pxPerMm) / pxPerMm, (comp.heightMm * pxPerMm) / pxPerMm);
+  let units = 0;
+  for (const box of layout.cells) {
+    drawGridBackground(ctx, box, comp, x, y, pxPerMm);
+    // Many grids have no fill. Check elapsed time without charging a paint for an empty background.
+    if (++units === PAINT_CHECK_INTERVAL) { yield 0; units = 0; }
+  }
+  units = 0;
+  for (const edge of resolveGridStrokes(layout, comp)) {
+    drawGridStroke(ctx, edge, x, y, pxPerMm, dpi);
+    if (++units === PAINT_CHECK_INTERVAL) { yield units; units = 0; }
+  }
+  for (const box of layout.cells) {
+    if (box.cell.children?.length) yield* paintGridCell(paint, comp, box, x, y);
+    else drawCanvasGridCell(ctx, box, comp, x, y, pxPerMm, dpi, fontFamily, measurer, images);
+    if (++units === PAINT_CHECK_INTERVAL) { yield units; units = 0; }
+  }
+  if (units) yield units;
+}
+
+async function paintDensePage(paint: CanvasPaint, page: PlanPage, options: OutputDiagnosticOptions): Promise<void> {
+  const checkpoint = createOutputScheduler(options);
+  for (const component of page.components) {
+    for (const units of paintComponent(paint, component)) {
+      const wait = checkpoint(units);
+      if (wait) await wait;
+    }
+  }
+}
+
 function drawMissingComponent(ctx: CanvasRenderingContext2D, comp: PlanComponent, x: number, y: number, width: number, height: number): void {
   ctx.save();
   ctx.strokeStyle = "#94a3b8";
@@ -281,6 +355,64 @@ function drawMissingComponent(ctx: CanvasRenderingContext2D, comp: PlanComponent
   ctx.font = "12px sans-serif";
   ctx.fillText(comp.fallbackText ?? `[${comp.kind}]`, x + 3, y + 14);
   ctx.restore();
+}
+
+function subpixelGrid(comp: PlanComponent, bitmapPxPerMm: number): boolean {
+  if (!comp.grid) return false;
+  const cells = comp.grid.cells;
+  const columns = comp.grid.colWidthsMm?.length ?? cells.reduce((width, row) => Math.max(width, row.length), 0);
+  return cells.length * columns > 4096 && (comp.heightMm * bitmapPxPerMm < cells.length || comp.widthMm * bitmapPxPerMm < columns);
+}
+
+function drawThumbnailBackgrounds(ctx: CanvasRenderingContext2D, comp: PlanComponent, layout: GridLayout, dpr: number): void {
+  const base = comp.style?.backgroundColor, scale = dpr * PX_PER_MM_BASE;
+  if (base) {
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, comp.widthMm * PX_PER_MM_BASE, comp.heightMm * PX_PER_MM_BASE);
+  }
+  for (const box of layout.cells) {
+    const color = box.cell.style?.backgroundColor;
+    if (!color || color === base) continue;
+    const x = Math.round(box.xMm * scale), y = Math.round(box.yMm * scale);
+    const right = Math.round((box.xMm + box.widthMm) * scale), bottom = Math.round((box.yMm + box.heightMm) * scale);
+    if (right === x || bottom === y) continue;
+    ctx.fillStyle = color;
+    ctx.fillRect(x / dpr, y / dpr, (right - x) / dpr, (bottom - y) / dpr);
+  }
+}
+
+function drawThumbnailGrid(ctx: CanvasRenderingContext2D, comp: PlanComponent, dpr: number): void {
+  const layout = resolveGridLayout(comp.grid!, comp.widthMm, comp.heightMm);
+  const x = comp.leftMm * PX_PER_MM_BASE, y = comp.topMm * PX_PER_MM_BASE;
+  ctx.save();
+  ctx.translate(x, y);
+  drawThumbnailBackgrounds(ctx, comp, layout, dpr);
+  const borders = resolveBoxBorders(comp.style);
+  if (borders.inner) {
+    const stroke = resolveStroke(comp.style);
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = Math.max(ptToPx(stroke.widthPt, 96), 0.25 / dpr);
+    ctx.beginPath();
+    for (const edge of layout.edges) {
+      const points = edge.kind === "h" ? [edge.from, edge.pos, edge.to, edge.pos] : [edge.pos, edge.from, edge.pos, edge.to];
+      ctx.moveTo(points[0]! * PX_PER_MM_BASE, points[1]! * PX_PER_MM_BASE);
+      ctx.lineTo(points[2]! * PX_PER_MM_BASE, points[3]! * PX_PER_MM_BASE);
+    }
+    ctx.stroke();
+    drawRectangleBorder(ctx, borders, 0, 0, comp.widthMm * PX_PER_MM_BASE, comp.heightMm * PX_PER_MM_BASE);
+  }
+  ctx.restore();
+}
+
+/** Sidebar-only raster. Subpixel grids show the sheet structure and visible color bands. */
+export function renderPageThumbnail(page: PlanPage, owner: Document): HTMLCanvasElement {
+  const dpr = Math.min(0.2, 116 / Math.max(1, page.pageWidthMm * PX_PER_MM_BASE));
+  const { canvas, ctx } = createPageCanvas(page, dpr, 96, undefined, owner);
+  for (const component of page.components) {
+    if (subpixelGrid(component, dpr * PX_PER_MM_BASE)) drawThumbnailGrid(ctx, component, dpr);
+    else drawComponent(ctx, component, PX_PER_MM_BASE, 96, DEFAULT_FONT_FAMILY, heuristicMeasurer);
+  }
+  return canvas;
 }
 
 export interface CanvasRenderResult {
@@ -321,18 +453,18 @@ export async function renderPlanToImages(
   if (format !== "png" && format !== "jpeg") throw new TypeError("Image format must be png or jpeg.");
   if (!Number.isFinite(quality) || quality < 0 || quality > 1) throw new RangeError("Image quality must be between 0 and 1.");
   throwIfAborted(options.signal);
+  const range = outputPageRange(plan.pages.length, options);
   const prepared = await resolvePlanAssets(plan, { ...options, format: "canvas" });
   plan = prepared.plan;
-  const diagnostics = [...prepared.diagnostics, ...reportOutputDiagnostics(plan, "canvas", options)];
+  const diagnostics = collectOutputDiagnostics(plan, "canvas", options, prepared, range).entries;
   const mime = format === "jpeg" ? "image/jpeg" : "image/png";
   const blobs: Blob[] = [];
-  const end = Math.min(plan.pages.length - 1, options.end ?? plan.pages.length - 1);
-  for (let index = Math.max(0, options.start ?? 0); index <= end; index++) {
+  for (let index = range.start; index <= range.end; index++) {
     throwIfAborted(options.signal);
     const canvas = await drawAsyncPage(plan.pages[index]!, index, canvasOptions, diagnostics);
     try { blobs.push(await encodeCanvas(canvas, mime, quality, options.signal)); }
     finally { canvas.width = 0; canvas.height = 0; }
-    await outputCheckpoint(options, blobs.length, end - Math.max(0, options.start ?? 0) + 1);
+    await outputCheckpoint(options, blobs.length, range.end - range.start + 1);
   }
   throwIfAborted(options.signal);
   return { blobs, diagnostics };
@@ -373,16 +505,15 @@ export function renderPlanToCanvas(
   const pxPerMm = (dpi / 96) * PX_PER_MM_BASE;
   const fontFamily = options.fontFamily ?? DEFAULT_FONT_FAMILY;
   const measurer = options.measurer ?? heuristicMeasurer;
-  const start = Math.max(0, options.start ?? 0);
-  const end = Math.min(plan.pages.length - 1, options.end ?? plan.pages.length - 1);
+  const range = outputPageRange(plan.pages.length, options);
   const canvases: HTMLCanvasElement[] = [];
-  const diagnostics = reportOutputDiagnostics(plan, "canvas", options);
+  const diagnostics = collectOutputDiagnostics(plan, "canvas", options, undefined, range).entries;
   // This synchronous API cannot decode images. Diagnose the selected page window
   // before allocating any bitmap, including when generic preflight supports images.
-  const imageDiagnostics = syncImageDiagnostics(plan, start, end);
+  const imageDiagnostics = syncImageDiagnostics(plan, range.start, range.end);
   for (const entry of imageDiagnostics) { notifyOutputDiagnostic(entry, options); diagnostics.push(entry); }
   if (options.fidelity === "strict" && imageDiagnostics.length) throw new OutputFidelityError(diagnostics);
-  for (let i = start; i <= end; i++) {
+  for (let i = range.start; i <= range.end; i++) {
     throwIfAborted(options.signal);
     const page = plan.pages[i]!;
     const { canvas, ctx } = createPageCanvas(page, dpr, dpi, options.maxCanvasPixels);
@@ -406,15 +537,21 @@ function syncImageDiagnostics(plan: RenderPlan, start: number, end: number): Out
 export async function renderPlanToCanvasAsync(plan: RenderPlan, options: AsyncCanvasRenderOptions = {}): Promise<CanvasRenderResult> {
   if (typeof document === "undefined") throw new Error("renderPlanToCanvasAsync 需要浏览器环境（Node 请使用 PDF 或 XLSX 输出）");
   throwIfAborted(options.signal);
+  const range = outputPageRange(plan.pages.length, options);
   const prepared = await resolvePlanAssets(plan, { ...options, format: "canvas" });
   plan = prepared.plan;
-  const diagnostics = [...prepared.diagnostics, ...reportOutputDiagnostics(plan, "canvas", options)];
+  const diagnostics = collectOutputDiagnostics(plan, "canvas", options, prepared, range).entries;
   const canvases: HTMLCanvasElement[] = [];
-  const end = Math.min(plan.pages.length - 1, options.end ?? plan.pages.length - 1);
-  for (let index = Math.max(0, options.start ?? 0); index <= end; index++) {
-    canvases.push(await drawAsyncPage(plan.pages[index]!, index, options, diagnostics));
+  try {
+    for (let index = range.start; index <= range.end; index++) {
+      canvases.push(await drawAsyncPage(plan.pages[index]!, index, options, diagnostics));
+    }
+    throwIfAborted(options.signal);
+    return { canvases, diagnostics };
+  } catch (error) {
+    for (const canvas of canvases) { canvas.width = 0; canvas.height = 0; }
+    throw error;
   }
-  return { canvases, diagnostics };
 }
 
 async function drawAsyncPage(page: PlanPage, pageIndex: number, options: AsyncCanvasRenderOptions, diagnostics: OutputDiagnostic[]): Promise<HTMLCanvasElement> {
@@ -424,8 +561,16 @@ async function drawAsyncPage(page: PlanPage, pageIndex: number, options: AsyncCa
   const images = await imagesForOutput(page, pageIndex, options, diagnostics);
   throwIfAborted(options.signal);
   const { canvas, ctx } = createPageCanvas(page, dpr, dpi, options.maxCanvasPixels);
-  for (const comp of page.components) drawComponent(ctx, comp, dpi / 25.4, dpi, fontFamily, options.measurer ?? heuristicMeasurer, images);
-  return canvas;
+  const pxPerMm = dpi / 25.4, measurer = options.measurer ?? heuristicMeasurer;
+  try {
+    if (densePaint(page.components)) await paintDensePage({ ctx, dpi, pxPerMm, fontFamily, measurer, images }, page, options);
+    else for (const comp of page.components) drawComponent(ctx, comp, pxPerMm, dpi, fontFamily, measurer, images);
+    throwIfAborted(options.signal);
+    return canvas;
+  } catch (error) {
+    canvas.width = 0; canvas.height = 0;
+    throw error;
+  }
 }
 
 async function imagesForOutput(page: PlanPage, pageIndex: number, options: AsyncCanvasRenderOptions, diagnostics: OutputDiagnostic[]): Promise<Map<string, CanvasImageSource>> {
@@ -463,8 +608,8 @@ export interface CanvasPager {
 
 /**
  * Canvas 虚拟化分页器（大报表专用）：
- * - 视口窗口化：只绘制窗口内页（computePageWindow 与 DOM 后端共用）
- * - 画布池：固定数量 canvas 复用重绘，滚动零新增位图
+ * - 视口窗口化：只绘制窗口内页，滚动复用页几何索引
+ * - 画布池：保留可见页的画布，离开窗口的槽位优先复用
  * - 分帧：每帧最多 pagesPerFrame 页，滚动期间不产生长任务
  *
  * 内存从 O(总页数) 降到 O(窗口+2×overscan)。
@@ -479,24 +624,24 @@ export function createCanvasPager(
   const fontFamily = options.fontFamily ?? DEFAULT_FONT_FAMILY;
   const measurer = options.measurer ?? heuristicMeasurer;
   const overscan = options.overscan ?? 1;
-  const gapPx = options.gapPx ?? 18;
-  const pagesPerFrame = options.pagesPerFrame ?? 1;
-
-  const pageHeightsPx = plan.pages.map((p) => p.pageHeightMm * pxPerMm);
-  const maxPageWidthPx = Math.max(1, ...plan.pages.map((p) => p.pageWidthMm * pxPerMm));
-  const windowState = { start: 0, end: -1 };
+  const gapPx = Number.isFinite(options.gapPx) ? Math.max(0, options.gapPx!) : 18;
+  const pagesPerFrame = Number.isFinite(options.pagesPerFrame) ? Math.max(1, Math.floor(options.pagesPerFrame!)) : 1;
+  const range = outputPageRange(plan.pages.length, options);
+  const sizes = range.end < range.start ? [] : plan.pages.slice(range.start, range.end + 1).map(page => measurePageSizePx(page, dpi));
+  const geometry = createPageWindowIndex(sizes.map(size => size.heightPx), gapPx);
+  const maxPageWidthPx = sizes.reduce((width, size) => Math.max(width, size.widthPx), 1);
+  const windowState = { start: range.start, end: range.start - 1 };
 
   let viewport: HTMLElement | null = null;
   let contentEl: HTMLElement | null = null;
   let topSpacer: HTMLElement | null = null;
   let bottomSpacer: HTMLElement | null = null;
-  /** 页槽：固定数量，与窗口内页一一对应（复用 canvas 位图） */
-  let slots: HTMLElement[] = [];
-  let raf = 0;
+  let slots = new Map<number, HTMLElement>();
+  let paintFrame = 0;
+  let scrollFrame = 0;
   let queued: number[] = [];
   let generation = 0;
   let imageController = new AbortController();
-  const diagnostics: OutputDiagnostic[] = [];
 
   function ensureLayout(): void {
     const vp = viewport!;
@@ -505,25 +650,16 @@ export function createCanvasPager(
     contentEl.style.cssText = `width:${maxPageWidthPx}px;margin:0 auto;`;
     topSpacer = document.createElement("div");
     bottomSpacer = document.createElement("div");
-    contentEl.appendChild(topSpacer);
-    slots = [];
-    const slotCount = Math.min(plan.pages.length, 3 + overscan * 2);
-    for (let i = 0; i < slotCount; i++) {
-      const slot = document.createElement("div");
-      slot.style.cssText = `margin:0 auto ${gapPx}px;box-shadow:0 2px 8px rgba(0,0,0,.35);background:#fff;`;
-      contentEl.appendChild(slot);
-      slots.push(slot);
-    }
-    contentEl.appendChild(bottomSpacer);
+    contentEl.append(topSpacer, bottomSpacer);
     vp.appendChild(contentEl);
   }
 
   async function drawPageInto(slot: HTMLElement, pageIndex: number): Promise<void> {
     const version = generation;
-    const prepared = await resolvePlanAssets(plan, { ...options, signal: imageController.signal, format: "canvas", start: pageIndex, end: pageIndex });
-    diagnostics.push(...prepared.diagnostics);
+    const signal = imageController.signal;
+    const prepared = await resolvePlanAssets(plan, { ...options, signal, format: "canvas", start: pageIndex, end: pageIndex });
     const page = prepared.plan.pages[pageIndex]!;
-    const images = await imagesForOutput(page, pageIndex, { ...options, signal: imageController.signal }, diagnostics);
+    const images = await imagesForOutput(page, pageIndex, { ...options, signal }, []);
     if (version !== generation || !viewport) return;
     const { widthPx: w, heightPx: h } = measurePageSizePx(page, dpi);
     // 画布池：槽位内已有 canvas 则复用（重设尺寸即清空位图，避免重复分配大块内存）
@@ -548,48 +684,61 @@ export function createCanvasPager(
       drawComponent(ctx, comp, pxPerMm, dpi, fontFamily, measurer, images);
     }
     canvas.dataset.canvasPage = String(pageIndex);
+    canvas.hidden = false;
     slot.style.height = `${h}px`;
     slot.style.width = `${w}px`;
   }
 
-  function applyWindow(win: { start: number; end: number }): void {
+  function makeSlot(): HTMLElement {
+    const slot = document.createElement("div");
+    slot.style.cssText = `margin:0 auto ${gapPx}px;box-shadow:0 2px 8px rgba(0,0,0,.35);background:#fff;`;
+    return slot;
+  }
+
+  function releaseSlot(slot: HTMLElement): void {
+    const canvas = slot.firstElementChild as HTMLCanvasElement | null;
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
+    slot.remove();
+  }
+
+  function applyWindow(win: PageWindow): void {
     generation++;
-    windowState.start = win.start;
-    windowState.end = win.end;
-    topSpacer!.style.height = `${win.start * gapPx + pageHeightsPx.slice(0, win.start).reduce((s, h) => s + h, 0)}px`;
-    const below = plan.pages.length - 1 - win.end;
-    bottomSpacer!.style.height = `${below * gapPx + pageHeightsPx.slice(win.end + 1).reduce((s, h) => s + h, 0)}px`;
-    // 窗口外槽位隐藏（避免空槽参与布局压矮滚动区），窗口内槽位先按页高占位
-    // （画布分帧绘完前布局即稳定，滚动高度不抖动）
-    const used = win.end - win.start + 1;
-    slots.forEach((slot, i) => {
-      if (i < used) {
-        slot.style.display = "";
-        const pageIndex = win.start + i;
-        slot.style.height = `${pageHeightsPx[pageIndex] ?? 0}px`;
-      } else {
-        slot.style.display = "none";
-      }
-    });
-    // 收集待渲染页（跳过已就位的槽位），分帧消费
+    if (!options.signal?.aborted) { imageController.abort(); imageController = new AbortController(); }
+    windowState.start = win.start + range.start;
+    windowState.end = win.end + range.start;
+    topSpacer!.style.height = `${win.padTopPx}px`;
+    bottomSpacer!.style.height = `${win.padBottomPx}px`;
+    const reusable: HTMLElement[] = [], next = new Map<number, HTMLElement>();
+    for (const [index, slot] of slots) if (index < windowState.start || index > windowState.end) reusable.push(slot);
     queued = [];
-    for (let i = win.start; i <= win.end; i++) {
-      const slot = slots[i - win.start];
-      if (!slot) continue;
-      const already = slot.firstElementChild as HTMLElement | null;
-      if (already?.dataset?.canvasPage !== String(i)) queued.push(i);
+    let preceding = topSpacer!;
+    for (let index = windowState.start; index <= windowState.end; index++) {
+      const slot = slots.get(index) ?? reusable.pop() ?? makeSlot();
+      const size = sizes[index - range.start]!;
+      slot.style.height = `${size.heightPx}px`;
+      slot.style.width = `${size.widthPx}px`;
+      if (preceding.nextElementSibling !== slot) contentEl!.insertBefore(slot, preceding.nextElementSibling);
+      next.set(index, slot);
+      preceding = slot;
+      const canvas = slot.firstElementChild as HTMLCanvasElement | null;
+      if (canvas?.dataset.canvasPage !== String(index)) {
+        if (canvas) { canvas.hidden = true; delete canvas.dataset.canvasPage; }
+        queued.push(index);
+      }
     }
+    reusable.forEach(releaseSlot);
+    slots = next;
     scheduleFrame();
   }
 
   function scheduleFrame(): void {
-    if (raf || queued.length === 0) return;
-    raf = requestAnimationFrame(() => {
-      raf = 0;
-      let budget = Math.max(1, pagesPerFrame);
+    if (paintFrame || queued.length === 0 || imageController.signal.aborted) return;
+    paintFrame = requestAnimationFrame(() => {
+      paintFrame = 0;
+      let budget = pagesPerFrame;
       while (queued.length > 0 && budget-- > 0) {
         const pageIndex = queued.shift()!;
-        const slot = slots[pageIndex - windowState.start];
+        const slot = slots.get(pageIndex);
         if (slot) void drawPageInto(slot, pageIndex).catch(() => { /* imagesForOutput reports decode failures; aborts are expected on detach. */ });
       }
       if (queued.length > 0) scheduleFrame();
@@ -597,27 +746,35 @@ export function createCanvasPager(
   }
 
   function onScroll(): void {
-    if (raf) return;
-    raf = requestAnimationFrame(() => {
-      raf = 0;
-      const vp = viewport!;
-      const win = computePageWindow({
-        pageHeightsPx,
-        viewportHeightPx: vp.clientHeight,
-        scrollTopPx: vp.scrollTop,
-        overscan,
-        gapPx
-      });
-      // 窗口未变（仍在缓冲内）则只继续消费队列
-      if (win.start !== windowState.start || win.end !== windowState.end) {
-        applyWindow(win);
-      } else {
-        scheduleFrame();
-      }
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      if (!viewport) return;
+      const win = geometry.window(viewport.clientHeight, viewport.scrollTop, overscan);
+      if (win.start + range.start !== windowState.start || win.end + range.start !== windowState.end) applyWindow(win);
     });
   }
 
   let resizeObserver: ResizeObserver | null = null;
+
+  function destroy(): void {
+    generation++;
+    imageController.abort();
+    options.signal?.removeEventListener("abort", abortImages);
+    if (paintFrame) cancelAnimationFrame(paintFrame);
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    paintFrame = scrollFrame = 0;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    viewport?.removeEventListener("scroll", onScroll);
+    queued = [];
+    slots.forEach(releaseSlot);
+    slots.clear();
+    contentEl?.remove();
+    contentEl = topSpacer = bottomSpacer = viewport = null;
+    windowState.start = range.start;
+    windowState.end = range.start - 1;
+  }
 
   return {
     attach(vp: HTMLElement) {
@@ -625,9 +782,10 @@ export function createCanvasPager(
         throw new Error("createCanvasPager 需要浏览器环境（SSR 请在客户端钩子中调用 attach）");
       }
       throwIfAborted(options.signal);
+      collectOutputDiagnostics(plan, "canvas", options, undefined, range);
+      if (viewport) destroy();
       imageController = new AbortController();
       options.signal?.addEventListener("abort", abortImages, { once: true });
-      reportOutputDiagnostics(plan, "canvas", options);
       viewport = vp;
       ensureLayout();
       vp.addEventListener("scroll", onScroll, { passive: true });
@@ -638,19 +796,7 @@ export function createCanvasPager(
       }
       onScroll();
     },
-    destroy() {
-      generation++;
-      imageController.abort();
-      options.signal?.removeEventListener("abort", abortImages);
-      if (raf) cancelAnimationFrame(raf);
-      raf = 0;
-      resizeObserver?.disconnect();
-      resizeObserver = null;
-      viewport?.removeEventListener("scroll", onScroll);
-      queued = [];
-      contentEl?.remove();
-      viewport = null;
-    },
+    destroy,
     window() {
       return { ...windowState };
     }

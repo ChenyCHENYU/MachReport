@@ -3,10 +3,10 @@ import type { MachReportHandle } from "../packages/mach-report/src/vue/controlle
 
 type FixtureWindow = Window & { __verticalFreeze: { report: MachReportHandle; original: string } };
 
-async function mountReport(page: Page, context = false, frozenColumns = 2): Promise<void> {
+async function mountReport(page: Page, context = false, frozenColumns = 2, wrappedLines = 3): Promise<void> {
   await page.goto("http://localhost:8610");
   await expect(page.getByText("产品出库单")).toBeVisible();
-  await page.evaluate(async ({ context, frozenColumns }) => {
+  await page.evaluate(async ({ context, frozenColumns, wrappedLines }) => {
     const source = await fetch("/src/main.ts").then(response => response.text());
     const vueUrl = source.match(/from ["']([^"']*\/vue\.js[^"']*)["']/)?.[1];
     const reportUrl = source.match(/from ["']([^"']*mach-report\/src\/vue\/index\.ts[^"']*)["']/)?.[1];
@@ -15,7 +15,7 @@ async function mountReport(page: Page, context = false, frozenColumns = 2): Prom
     const { ReportPreview, createTableTemplate, createReportSource, useMachReport } = await import(reportUrl) as typeof import("../packages/mach-report/src/vue/index");
     const columns = Array.from({ length: 32 }, (_, index) => ({
       field: `c${index}`,
-      header: context && index === 0 ? "精炼进站\n送电开始\n送电结束" : `字段 ${index + 1}`,
+      header: context && index === 0 ? Array.from({ length: wrappedLines }, (_, row) => `精炼工序 ${row + 1}`).join("\n") : `字段 ${index + 1}`,
       widthMm: 29
     }));
     const detail = Array.from({ length: 132 }, (_, row) => Object.fromEntries(columns.map((column, index) => [column.field, `R${row + 1}C${index + 1}`])));
@@ -41,7 +41,7 @@ async function mountReport(page: Page, context = false, frozenColumns = 2): Prom
       interaction: { freezeHeaders: true, frozenColumns, freezeHeaderContext: context },
       showExport: false, showPrint: false, showPdfWindow: false
     }) }).mount(target);
-  }, { context, frozenColumns });
+  }, { context, frozenColumns, wrappedLines });
   const root = page.locator("#vertical-freeze-fixture");
   await expect(root.locator('[data-page="2"] [role="columnheader"]').first()).toBeVisible();
   await page.evaluate(() => {
@@ -208,7 +208,7 @@ test("多行列头保留标题和日期口径，继续滚动时由续页接替",
   await page.screenshot({ path: testInfo.outputPath("frozen-header-context.png") });
   await testInfo.attach("frozen-header-context", { path: testInfo.outputPath("frozen-header-context.png"), contentType: "image/png" });
   // The same opt-in should leave readable space for rows when embedded in a short panel.
-  await page.setViewportSize({ width: 1440, height: 226 });
+  await page.setViewportSize({ width: 1440, height: 270 });
   await expect(viewport.locator(".mrp-header-with-context")).toHaveCount(0);
   const shortPanel = await viewport.evaluate(element => {
     element.scrollTop = 290;
@@ -223,4 +223,100 @@ test("多行列头保留标题和日期口径，继续滚动时由续页接替",
   });
   expect(Math.abs(shortPanel.headerOffset)).toBeLessThan(2);
   expect(shortPanel.visibleBody).toBe(true);
+});
+
+test("短容器释放过高的表头并保留冻结列、虚拟正文和定位", async ({ page }) => {
+  await mountReport(page, true, 2, 12);
+  const root = page.locator("#vertical-freeze-fixture"), viewport = root.locator(".mrp-body");
+  await expect(viewport.locator('[data-page="1"] .mrp-header-sticky')).toHaveCount(1);
+  await page.setViewportSize({ width: 1440, height: 280 });
+  for (const zoom of ["100%", "150%"]) {
+    await root.getByRole("button", { name: zoom, exact: true }).click();
+    await expect(viewport.locator(".mrp-header-sticky")).toHaveCount(0);
+    await viewport.evaluate(element => { element.scrollTop = 630; element.scrollLeft = 290; });
+    await expect.poll(() => viewport.evaluate(element => {
+      const rect = element.getBoundingClientRect(), x = rect.left + 72;
+      return [0.25, 0.5, 0.75].every(fraction => {
+        const cell = document.elementFromPoint(x, rect.top + element.clientHeight * fraction)?.closest("td");
+        return cell?.getAttribute("role") === "gridcell" && cell.classList.contains("mrp-cell-column-frozen");
+      });
+    })).toBe(true);
+    const correct = await page.evaluate(async () => {
+      const { report } = (window as FixtureWindow).__verticalFreeze;
+      const components = report.getPlan()!.pages[0]!.components;
+      const index = components.findIndex(component => component.table?.role === "body" && component.table.rowIndex === 12);
+      const success = await report.focusCell({ pageIndex: 0, componentIndex: index, rowIndex: 0, columnIndex: 4 });
+      const active = document.activeElement;
+      const rect = active?.getBoundingClientRect();
+      const hit = rect && document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return success && !!active?.contains(hit ?? null) && active.textContent === "R13C5";
+    });
+    expect(correct).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(viewport.locator('[data-page="1"] .mrp-header-sticky')).toHaveCount(1);
+});
+
+test("宽表缩放保留正文阅读点及滚动边界，显式翻页与搜索继续优先", async ({ page }) => {
+  await mountReport(page);
+  const root = page.locator("#vertical-freeze-fixture"), viewport = root.locator(".mrp-body");
+  const zoom = (name: string) => root.getByRole("button", { name, exact: true });
+  const at = (point?: { x: number; y: number }) => viewport.evaluate((element, point) => {
+    const rect = element.getBoundingClientRect();
+    const x = point?.x ?? rect.left + element.clientWidth / 2;
+    const y = point?.y ?? rect.top + element.clientHeight / 2;
+    return document.elementFromPoint(x, y)?.closest("td")?.textContent;
+  }, point);
+  await viewport.evaluate(element => { element.scrollLeft = 1400; element.scrollTop = 320; });
+  await expect.poll(at).toMatch(/^R\d+C\d+$/);
+  const center = await at();
+  await zoom("150%").click();
+  await expect.poll(at).toBe(center);
+  const bounds = (await viewport.boundingBox())!;
+  const pointer = { x: bounds.x + bounds.width * 0.67, y: bounds.y + bounds.height * 0.35 };
+  const before = await at(pointer), left = await viewport.evaluate(element => element.scrollLeft);
+  expect(before).toMatch(/^R\d+C\d+$/);
+  await page.mouse.move(pointer.x, pointer.y);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -80);
+  await page.keyboard.up("Control");
+  await expect.poll(() => viewport.evaluate(element => element.scrollLeft)).toBeGreaterThan(left);
+  await expect.poll(() => at(pointer)).toBe(before);
+
+  await viewport.evaluate(element => { element.scrollLeft = element.scrollWidth; element.scrollTop = element.scrollHeight; });
+  await zoom("100%").click();
+  await expect.poll(() => viewport.evaluate(element => ({
+    right: Math.abs(element.scrollWidth - element.clientWidth - element.scrollLeft) < 2,
+    bottom: Math.abs(element.scrollHeight - element.clientHeight - element.scrollTop) < 2
+  }))).toEqual({ right: true, bottom: true });
+  await viewport.evaluate(element => { element.scrollLeft = 0; element.scrollTop = 0; });
+  await zoom("150%").click();
+  expect(await viewport.evaluate(element => [element.scrollLeft, element.scrollTop])).toEqual([0, 0]);
+  await zoom("适宽").click();
+  await expect.poll(() => viewport.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(2);
+
+  // The explicit navigation can arrive before the pending zoom reaches the DOM.
+  await zoom("100%").click();
+  await viewport.evaluate(element => { element.scrollLeft = 900; element.scrollTop = 300; });
+  await page.evaluate(() => {
+    const { report } = (window as FixtureWindow).__verticalFreeze;
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>("#vertical-freeze-fixture button")];
+    buttons.find(button => button.textContent?.trim() === "150%")!.click();
+    report.gotoPage(2);
+  });
+  await expect.poll(() => viewport.evaluate(element => {
+    const second = element.querySelector('[data-page="2"]');
+    return second ? Math.abs(second.getBoundingClientRect().top - element.getBoundingClientRect().top) : Infinity;
+  })).toBeLessThan(26);
+
+  await root.getByRole("button", { name: "内容搜索", exact: true }).click();
+  await root.getByRole("textbox", { name: "内容搜索", exact: true }).fill("R116C28");
+  await expect(root.locator(".mrp-search-count")).toHaveText("1/1");
+  await zoom("100%").click();
+  await expect.poll(() => viewport.evaluate(element => {
+    const mark = element.querySelector(".mrp-hit-current");
+    if (!mark) return false;
+    const rect = mark.getBoundingClientRect();
+    return mark.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  })).toBe(true);
 });

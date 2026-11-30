@@ -20,8 +20,8 @@ const props = defineProps<{
   pendingCount?: number;
   reviewConflicts?: boolean;
 }>();
-defineEmits<{ (e: "undo"): void; (e: "redo"): void; (e: "restore"): void; (e: "review-conflicts", event: Event): void; (e: "locate", edit: ReportCellEdit): void }>();
-const { opened, root, trigger, panel, onKeydown } = usePopover();
+defineEmits<{ (e: "undo"): void; (e: "redo"): void; (e: "restore"): void; (e: "review-conflicts", event: Event): void; (e: "locate", edit: ReportCellEdit, dismiss: () => void): void }>();
+const { opened, root, trigger, panel, close, onKeydown } = usePopover();
 const id = `mrp-changes-${getCurrentInstance()?.uid ?? 0}`;
 const query = ref("");
 const dataset = ref("");
@@ -77,7 +77,7 @@ watch(datasets, values => { if (dataset.value && !values.includes(dataset.value)
         <p v-else-if="!matches.length" class="mrp-changes-empty">{{ messages.changesNoMatches }}</p>
         <ol v-else :start="page * windowSize + 1">
           <li v-for="(edit, index) in visible" :key="page * windowSize + index">
-            <button type="button" :disabled="busy || saving" @click="$emit('locate', edit)">{{ label(edit) }}</button>
+            <button type="button" :disabled="busy || saving" @click="$emit('locate', edit, close)">{{ label(edit) }}</button>
             <span><s :title="messages.changesBefore">{{ edit.previousText || '∅' }}</s><i aria-hidden="true">→</i><strong :title="messages.changesAfter">{{ edit.text || '∅' }}</strong></span>
           </li>
         </ol>

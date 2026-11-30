@@ -1,32 +1,57 @@
 import type { RenderPlan } from "../../schema/render-plan";
-import { pageTexts, type PlanTextTarget } from "./plan-texts";
+import { pageTexts, type PlanTextPosition, type PlanTextTarget } from "./plan-texts";
 import { scanTextMatches } from "./text-matches";
 
 interface IndexedTarget { pageIndex: number; target: PlanTextTarget & { occurrence: number } }
 interface Interval { start: number; count: number; value: IndexedTarget }
+interface Bookmark { start: number; pageIndex: number; position: PlanTextPosition }
 const HALF_LIMIT = 512;
+const BOOKMARK_LIMIT = 512;
 function sameTarget(left: PlanTextTarget, right: PlanTextTarget): boolean {
   return left.componentIndex === right.componentIndex && left.rowIndex === right.rowIndex && left.columnIndex === right.columnIndex;
 }
 function intervalTarget(entry: Interval, ordinal: number): IndexedTarget {
   return { pageIndex: entry.value.pageIndex, target: { ...entry.value.target, occurrence: entry.value.target.occurrence + ordinal - entry.start } };
 }
-function findInterval(length: number, at: (index: number) => Interval, ordinal: number): IndexedTarget | undefined {
+function preceding<T extends { start: number }>(length: number, at: (index: number) => T, ordinal: number): T | undefined {
   let low = 0, high = length;
   while (low < high) {
     const middle = (low + high) >>> 1;
     if (at(middle).start <= ordinal) low = middle + 1;
     else high = middle;
   }
-  if (!low) return;
-  const entry = at(low - 1);
-  return ordinal < entry.start + entry.count ? intervalTarget(entry, ordinal) : undefined;
+  return low > 0 ? at(low - 1) : undefined;
+}
+function findInterval(length: number, at: (index: number) => Interval, ordinal: number): IndexedTarget | undefined {
+  const entry = preceding(length, at, ordinal);
+  return entry && ordinal < entry.start + entry.count ? intervalTarget(entry, ordinal) : undefined;
+}
+
+/** Keep checkpoints distributed over the full result set with bounded memory. */
+function createSearchBookmarks() {
+  let entries: Bookmark[] = [], step = 256, next = 0;
+  return {
+    record(pageIndex: number, start: number, position: PlanTextPosition): void {
+      if (start < next) return;
+      if (entries.length >= BOOKMARK_LIMIT) {
+        entries = entries.filter((_, index) => index % 2 === 0);
+        step *= 2;
+      }
+      entries.push({ start, pageIndex, position });
+      next = start + step;
+    },
+    find(ordinal: number, pageIndex: number): Bookmark | undefined {
+      const entry = preceding(entries.length, index => entries[index]!, ordinal);
+      return entry?.pageIndex === pageIndex ? entry : undefined;
+    }
+  };
 }
 
 /** A query keeps at most 1024 matching text intervals, never one object per hit/cell.
  * Repeated segments of one cell share its local occurrence sequence. */
 export function createSearchTargetIndex() {
   const first: Interval[] = [], tail: Interval[] = [];
+  const bookmarks = createSearchBookmarks();
   let cursor = 0, previousPage = -1, previousTarget: PlanTextTarget | undefined, local = 0;
   function record(pageIndex: number, target: PlanTextTarget | undefined, count: number, start: number): void {
     if (!target) { previousTarget = undefined; return; }
@@ -43,6 +68,7 @@ export function createSearchTargetIndex() {
   }
   return {
     record,
+    bookmarks,
     get size() { return first.length + tail.length; },
     find(ordinal: number): IndexedTarget | undefined {
       return findInterval(first.length, index => first[index]!, ordinal)
@@ -53,8 +79,8 @@ export function createSearchTargetIndex() {
 
 /** Overflow retains the original exact traversal, yielding instead of blocking a
  * navigation/computed getter. There is only one active lookup per preview. */
-export function locateSearchTarget(plan: RenderPlan, pageIndex: number, occurrence: number, query: string, complete: (target: IndexedTarget["target"] | undefined) => void): () => void {
-  const stream = pageTexts(plan, pageIndex, pageIndex + 1);
+export function locateSearchTarget(plan: RenderPlan, pageIndex: number, occurrence: number, query: string, position: PlanTextPosition | undefined, complete: (target: IndexedTarget["target"] | undefined) => void): () => void {
+  const stream = pageTexts(plan, pageIndex, pageIndex + 1, position);
   let timer: ReturnType<typeof setTimeout> | undefined, cancelled = false;
   let previous: PlanTextTarget | undefined, local = 0;
   function scan(): void {

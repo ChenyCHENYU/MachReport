@@ -5,6 +5,7 @@ import { createDiagnosticCollector, type DiagnosticSummary } from "./diagnostic-
 import { notifyOutputDiagnostic } from "./diagnostic-notification";
 import { waitForOutput, assertOutputActive } from "./progress";
 import { createImageMediaInspector, ImageMediaError, type ImageMediaOptions } from "./media";
+import { outputPageRange, type OutputPageRange } from "./page-range";
 
 export type ImageComponentKind = "image" | "chart" | "barcode" | "qrcode";
 
@@ -171,9 +172,9 @@ function inspectExistingMedia(components: Iterable<PlanComponent>, inspect: Retu
     }
   }
 }
-function prepareAssetInspection(plan: RenderPlan, options: ResolvePlanAssetsOptions) {
+function prepareAssetInspection(plan: RenderPlan, options: ResolvePlanAssetsOptions, range: OutputPageRange) {
   const collection = { components: new Set<PlanComponent>(), invalidContainer: undefined as string | undefined };
-  assertBoundedRenderTree(plan, collection);
+  assertBoundedRenderTree(plan, collection, range);
   const budget = assetBudget(options);
   const inspectImage = createImageMediaInspector(options);
   if (collection.invalidContainer) throw new TypeError(`${collection.invalidContainer}: 组件树容器应为数组`);
@@ -192,7 +193,8 @@ function assetResult(plan: RenderPlan, diagnostics: AssetState["diagnostics"], l
 export async function resolvePlanAssets(plan: RenderPlan, options: ResolvePlanAssetsOptions = {}): Promise<{ plan: RenderPlan; diagnostics: OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }> {
   assertOutputActive(options.signal);
   const diagnostics = createDiagnosticCollector<OutputDiagnostic>(options.diagnosticLimit);
-  const { budget, inspectImage } = prepareAssetInspection(plan, options);
+  const range = outputPageRange(plan.pages.length, options);
+  const { budget, inspectImage } = prepareAssetInspection(plan, options, range);
   if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
   const controller = new AbortController();
   const abort = () => controller.abort(options.signal?.reason);
@@ -201,15 +203,18 @@ export async function resolvePlanAssets(plan: RenderPlan, options: ResolvePlanAs
   const state: AssetState = { options, signal: controller.signal, diagnostics, rendered: 0, bytes: 0, budget, cache: new WeakMap(), inspectImage };
   const timer = setTimeout(() => timeoutAssets(state, controller), budget.maxDurationMs);
   try {
-    const pages = [];
-    for (const [pageIndex, page] of plan.pages.entries()) {
-      if (pageIndex < (options.start ?? 0) || pageIndex > (options.end ?? plan.pages.length - 1)) { pages.push(page); continue; }
+    let pages: RenderPlan["pages"] | undefined;
+    for (let pageIndex = range.start; pageIndex <= range.end; pageIndex++) {
+      const page = plan.pages[pageIndex]!;
       const components: PlanComponent[] = [];
       for (const [componentIndex, component] of page.components.entries()) components.push(await resolveComponent(state, component, { component, pageIndex, componentIndex, componentPath: [] }, new Set()));
-      pages.push(components.some((component, index) => component !== page.components[index]) ? { ...page, components } : page);
+      if (components.some((component, index) => component !== page.components[index])) {
+        pages ??= [...plan.pages];
+        pages[pageIndex] = { ...page, components };
+      }
     }
     throwIfAborted(state.signal);
     assertAssetFidelity(state);
-    return assetResult(pages.some((page, index) => page !== plan.pages[index]) ? { ...plan, pages } : plan, state.diagnostics, options.diagnosticLimit);
+    return assetResult(pages ? { ...plan, pages } : plan, state.diagnostics, options.diagnosticLimit);
   } finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); }
 }

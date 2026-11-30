@@ -10,7 +10,7 @@ export interface ReportColumnEntry extends ReportColumnTarget {
   pageIndex: number;
 }
 
-function columnLabels(component: PlanComponent): string[] {
+export function columnLabels(component: PlanComponent): string[] {
   const keys = component.table?.columnKeys ?? [];
   const labels = keys.map(() => [] as string[]);
   if (!component.grid) return keys;

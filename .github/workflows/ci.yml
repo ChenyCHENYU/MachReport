@@ -17,20 +17,22 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
+        env:
+          MR_VERIFY_ARTIFACT_DIR: /tmp/mach-report-artifact
+          VITEST_MAX_WORKERS: 3
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
       - name: Java to Node reference HTTP contract
-        run: node scripts/check-server-example.mjs
-      - name: Pack actual compatibility artifact
         run: |
-          mkdir -p /tmp/mach-report-artifact
-          pnpm --filter @agile-team/mach-report pack --pack-destination /tmp/mach-report-artifact
+          archive="$(node scripts/release-artifact.mjs /tmp/mach-report-artifact "$GITHUB_SHA")"
+          node scripts/check-server-example.mjs "$archive"
       - uses: actions/upload-artifact@v4
         with:
           name: npm-compat-artifact
-          path: /tmp/mach-report-artifact/*.tgz
+          path: /tmp/mach-report-artifact/
+          if-no-files-found: error
           retention-days: 3
       - name: Install browsers for E2E
         run: pnpm exec playwright install chromium --with-deps
@@ -42,6 +44,7 @@ jobs:
           name: playwright-traces
           path: test-results/
           retention-days: 7
+
       - name: Upload HTML report
         uses: actions/upload-artifact@v4
         if: always()
@@ -70,8 +73,8 @@ jobs:
       - name: Actual artifact types, binaries, SSR and mounted Vue client
         shell: bash
         run: |
-          archive=(/tmp/mach-report-artifact/*.tgz)
-          node scripts/check-compat.mjs --archive="${archive[0]}" --vue=${{ matrix.vue }} --client=${{ matrix.node == 22 || matrix.node == 24 }}
+          archive="$(node scripts/release-artifact.mjs /tmp/mach-report-artifact "$GITHUB_SHA")"
+          node scripts/check-compat.mjs --archive="$archive" --vue=${{ matrix.vue }} --client=${{ matrix.node == 22 || matrix.node == 24 }}
 
   browser-compat:
     runs-on: ubuntu-latest
@@ -87,6 +90,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @agile-team/mach-report-federation build
       - run: pnpm exec playwright install ${{ matrix.browser }} --with-deps
       - name: Cross-engine rendering, Excel fidelity, params and wide report workflows
         run: pnpm exec playwright test --browser=${{ matrix.browser }} --retries=0
@@ -96,3 +100,25 @@ jobs:
           name: playwright-${{ matrix.browser }}-traces
           path: test-results/
           retention-days: 7
+
+  release-candidate:
+    needs: [verify, runtime-compat, browser-compat]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-compat-artifact
+          path: /tmp/mach-report-artifact
+      - name: Record successful verification of the exact archive
+        run: node scripts/release-artifact.mjs /tmp/mach-report-artifact "$GITHUB_SHA" "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-release-artifact
+          path: /tmp/mach-report-artifact/
+          if-no-files-found: error
+          retention-days: 3

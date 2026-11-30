@@ -23,11 +23,10 @@ import {
 } from "vue";
 import type { PropType } from "vue";
 import type { RenderPlan, ReportCellEdit, AssetRenderOptions } from "@agile-team/mach-report";
-import {
-  renderPlanToCanvas
-} from "@agile-team/mach-report";
+import { renderPageThumbnail } from "../render/canvas";
 import { normalizeReportIds, type PlanFetcher } from "./adapters";
-import { usePageWindow } from "./composables/usePageWindow";
+import { createPageWindow } from "./composables/usePageWindow";
+import { keyboardPageTarget } from "./page-shortcuts";
 import { usePageRendering } from "./composables/usePageRendering";
 import { useZoom } from "./composables/useZoom";
 import { usePreviewOutput } from "./composables/usePreviewOutput";
@@ -99,6 +98,9 @@ import { cloneReportSnapshot } from "./snapshot";
 import { usePreviewConfiguration } from "./composables/usePreviewConfiguration";
 import { type ReportFieldTarget } from "./composables/useCellSelection";
 import { useFrozenPanes } from "./composables/useFrozenPanes";
+import { previewTargetVisible } from "./composables/preview-target";
+import { capturePreviewZoomAnchor, restorePreviewZoomAnchor, type ZoomPointer } from "./composables/preview-zoom-anchor";
+import { usePreviewGridSemantics } from "./composables/preview-grid-semantics";
 import { useReportParams } from "./composables/useReportParams";
 import { usePreviewSession } from "./composables/usePreviewSession";
 import { type MachReportToolbarOptions, type ReportEmptyState, type ReportPreviewPreferences, type ReportPreviewTool, type ReportInteractionOptions, type ReportPreferencesOptions, type ReportSection, type ReportRefreshOptions } from "./tools";
@@ -213,7 +215,7 @@ const session = usePreviewSession({
   },
   events: { warning: message => emit("warning", message), logWarning: message => resolved.value.logger.warn("[mach-report] 报表告警:", message), loaded: count => emit("loaded", count), imported: result => emit("template-import", result) }
 });
-const { plan, loading, importing, stale: sessionStale, importedResult, loadedContext, timing, reload, importExcel } = session;
+const { plan, loading, importing, stale: sessionStale, savedPreview, importedResult, loadedContext, timing, reload, importExcel } = session;
 
 const wideReport = computed(() => !!plan.value?.pages.length && plan.value.pages.every((page) => page.layout === "wide"));
 const PX_PER_MM = 96 / 25.4;
@@ -274,6 +276,7 @@ function restoreReadingPosition(): void {
 
 async function retryRetainedSnapshot(): Promise<void> {
   if (destroyed || retryingSnapshot.value || loading.value || effectiveRefresh.value.pending) return;
+  if (savedPreview.value) { await retrySavedPreview(savedPreview.value); return; }
   const retry = effectiveRefresh.value.stale ? effectiveRefresh.value.retry : undefined;
   if (!retry) { await reload(); return; }
   retryingSnapshot.value = true;
@@ -284,6 +287,24 @@ async function retryRetainedSnapshot(): Promise<void> {
     errorMessage.value = error.message;
     reportError(error.message, error.code, error.cause);
   } finally { retryingSnapshot.value = false; }
+}
+
+async function retrySavedPreview(previous: RenderPlan): Promise<void> {
+  if (!loadedContext.value) { await reload(); return; }
+  retryingSnapshot.value = true;
+  errorMessage.value = "";
+  try {
+    // Read the accepted query scope only. This recovery never executes a save callback.
+    const candidate = await session.prepareLatest(new AbortController().signal);
+    if (savedPreview.value === previous) candidate.accept();
+  } catch (cause) {
+    if (destroyed || savedPreview.value !== previous || (cause as Error | undefined)?.name === "AbortError") return;
+    const error = normalizeReportLoadError(cause);
+    errorMessage.value = error.message;
+    reportError(error.message, error.code, error.cause);
+  } finally {
+    retryingSnapshot.value = false;
+  }
 }
 
 function reportError(message: string, code: MachReportErrorCode, cause?: unknown): void {
@@ -297,7 +318,9 @@ const {
   effectiveGapPx, effectiveShowParams, availableTools, tools, toolState, visibleExportFormats,
   effectiveEditable, effectiveExcelImport, persistedEditing, emptyStateContent, sessionInteraction, effectivePreferences, effectiveRefresh, unavailableReasons
 } = usePreviewConfiguration(props, wideReport, (message) => emit("warning", message));
-const stale = computed(() => sessionStale.value || !!plan.value && effectiveRefresh.value.stale === true);
+const hasSavedPreview = computed(() => !!savedPreview.value && savedPreview.value === plan.value);
+const stale = computed(() => hasSavedPreview.value || sessionStale.value || !!plan.value && effectiveRefresh.value.stale === true);
+const savedPreviewMessage = computed(() => resolvedMessages.value.savedPreviewRefreshRequired ?? "修改已保存。当前预览尚未同步，请重新读取报表。");
 const interactionBlocked = computed(() => loading.value || stale.value || effectiveRefresh.value.pending === true);
 const pdfToolsEnabled = computed(() => toolState.value.pdf || toolState.value.pdfWindow);
 const effectivePrefill = computed(() => props.prefill ?? resolved.value.prefill);
@@ -334,8 +357,9 @@ async function toggleSettings(section: "general" | "tools" | "advanced" = "gener
   settingsSection.value = section;
   settingsOpen.value = true;
 }
+const gridSemantics = usePreviewGridSemantics({ root: containerRef, plan, currentPage: () => currentPage.value });
 const { editing, cells, cellStatus, discard, confirmDiscard } = usePreviewEditing({
-  plan, root: containerRef, options: effectiveEditable,
+  plan, root: containerRef, viewport: viewportRef, currentPage: () => currentPage.value, gridSemantics, options: effectiveEditable,
   query: () => loadedContext.value,
   selectionEnabled: () => !!effectiveEditable.value || calculationsEnabled.value || !!effectiveDataComparison.value || !!(props.drill ?? resolved.value.drill),
   busy: () => interactionBlocked.value || importing.value || exporting.value !== null || printing.value,
@@ -348,7 +372,13 @@ const { editing, cells, cellStatus, discard, confirmDiscard } = usePreviewEditin
     error: cause => reportError(cause instanceof Error ? cause.message : "修改保护回调失败", "config", cause)
   },
   changed: edit => { lastError.value = null; exportNotice.value = null; emit("cell-edit", edit); },
-  failed: (message, cause) => { exportNotice.value = { kind: "error", message }; reportError(message, "edit", cause); }
+  failed: (message, cause) => { exportNotice.value = { kind: "error", message }; reportError(message, "edit", cause); },
+  savedPreviewUnavailable(previous, evidence, cause) {
+    if (!session.markSavedPreviewUnavailable(previous, evidence)) return;
+    errorMessage.value = "";
+    exportNotice.value = null;
+    reportError(savedPreviewMessage.value, "edit", cause);
+  }
 });
 const conflictRecovery = usePreviewConflictRecovery({
   plan, busy: () => interactionBlocked.value || importing.value || editing.saving.value || !!exporting.value || printing.value,
@@ -414,9 +444,11 @@ const drill = useReportDrill({
   beforeOpen: () => confirmDiscard("leave")
 });
 function cancelTask(): void { task.cancel(); }
-function locateEdit(edit: ReportCellEdit): void {
+function locateEdit(edit: ReportCellEdit, dismiss: () => void): void {
   const address = editing.resolveAddress(edit);
-  if (address) void cells.focusCell(address);
+  if (!address) return;
+  dismiss();
+  void cells.focusCell(address);
 }
 async function locateTarget(target: ReportFieldTarget): Promise<void> {
   if (!await cells.focusField(target)) exportNotice.value = { kind: "warning", message: resolvedMessages.value.locateFieldMissing ?? "Field not found" };
@@ -480,25 +512,52 @@ const { zoom, zoomMode, applyFitZoom, setZoom } = useZoom(() => ({
   pageWidthPx: pageWindow.contentSize.value.w || 210 * PX_PER_MM
 }));
 
-const pageWindow = usePageWindow(plan, zoom, {
+const pageWindow = createPageWindow(plan, zoom, {
   pxPerMm: PX_PER_MM,
   gapPx: effectiveGapPx,
   overscan: computed(() => resolved.value.preview.overscanPages)
 });
 const { contentSize, windowRange, visiblePages, makeScrollHandler, refreshViewport } = pageWindow;
 const onViewportScroll = makeScrollHandler(currentPage, pageCount);
+watch([visiblePages, currentPage], gridSemantics.schedule, { flush: "post" });
+watch(visiblePages, pages => {
+  const viewport = viewportRef.value;
+  const focused = viewport?.ownerDocument.activeElement;
+  if (!viewport || !(focused instanceof HTMLElement) || !viewport.contains(focused) || !focused.matches("td[data-mr-row-index]")) return;
+  const holder = focused.closest<HTMLElement>("[data-page]");
+  if (holder && !pages.some(item => item.index + 1 === Number(holder.dataset.page))) viewport.focus({ preventScroll: true });
+}, { flush: "pre" });
 const frozenPanes = useFrozenPanes({ root: containerRef, viewport: viewportRef, plan, zoom, options: () => effectiveInteraction.value });
 const nativePaneZoom = computed(() => !!(effectiveInteraction.value.freezeHeaders || effectiveInteraction.value.frozenColumns));
 // Apply new zoom insets in the same DOM flush; a deferred frame leaves a visible offset.
 watch([effectiveInteraction, zoom], () => frozenPanes.refresh(), { flush: "post" });
 
 /** 缩放原始值（Ctrl+滚轮/键盘 ± 用）：clamp 30%~300% */
-function setZoomRaw(next: number): void {
-  setZoom(next * 100);
+function setZoomRaw(next: number, pointer?: ZoomPointer): void {
+  setReadingZoom(next * 100, pointer);
+}
+
+let zoomAnchorGeneration = 0;
+function setReadingZoom(mode: "fit" | number, pointer?: ZoomPointer): void {
+  const generation = ++zoomAnchorGeneration, source = plan.value;
+  const viewport = viewportRef.value, content = containerRef.value;
+  const anchor = mode !== "fit" && wideReport.value && !previewMatch.value && viewport && content
+    ? capturePreviewZoomAnchor(viewport, content, pointer) : undefined;
+  setZoom(mode);
+  const scale = zoom.value;
+  if (!anchor || !viewport || !content || anchor.scale === scale) return;
+  if (anchor.y) pageWindow.prepareViewportTop(anchor.scrollTop + anchor.y.position * (scale - anchor.scale));
+  void nextTick(() => {
+    if (destroyed || generation !== zoomAnchorGeneration || source !== plan.value || scale !== zoom.value || previewMatch.value) return;
+    restorePreviewZoomAnchor(viewport, content, anchor, scale);
+    refreshViewport(viewport);
+    pageRendering.refreshViewport();
+  });
 }
 
 function gotoPage(n: number): void {
   if (destroyed || pageCount.value <= 0) return;
+  zoomAnchorGeneration++;
   const target = Math.max(1, Math.min(pageCount.value, n));
   currentPage.value = target;
   const vp = viewportRef.value;
@@ -557,7 +616,7 @@ watch(() => toolState.value.search, (enabled) => {
 function onWheel(e: WheelEvent): void {
   if (!e.ctrlKey || !toolState.value.zoom) return;
   e.preventDefault();
-  setZoomRaw(zoom.value * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+  setZoomRaw(zoom.value * (e.deltaY < 0 ? 1.1 : 1 / 1.1), e);
 }
 
 function onKeydown(e: KeyboardEvent): void {
@@ -569,23 +628,13 @@ function onKeydown(e: KeyboardEvent): void {
     void nextTick(() => toolbarRef.value?.focusSearch());
     return;
   }
+  const targetPage = keyboardPageTarget(e.key, currentPage.value, pageCount.value);
+  if (targetPage !== undefined) {
+    e.preventDefault();
+    gotoPage(targetPage);
+    return;
+  }
   switch (e.key) {
-    case "PageDown":
-      e.preventDefault();
-      gotoPage(currentPage.value + 1);
-      break;
-    case "PageUp":
-      e.preventDefault();
-      gotoPage(currentPage.value - 1);
-      break;
-    case "Home":
-      e.preventDefault();
-      gotoPage(1);
-      break;
-    case "End":
-      e.preventDefault();
-      gotoPage(pageCount.value);
-      break;
     case "+":
     case "=":
       e.preventDefault();
@@ -616,9 +665,11 @@ watch([zoomMode, zoom], ([mode], [previousMode]) => { if (mode !== "fit" || prev
 watch(interactionBlocked, blocked => { if (blocked) output.invalidatePending(); }, { flush: "sync" });
 
 /** 窗口内页 → DOM（holder 首次出现时挂载，页面级懒渲染）+ 搜索高亮 */
+const previewMatch = computed(() => search.visible.value ? search.activeMatch.value : null);
+const previewQuery = computed(() => search.visible.value ? search.query.value : "");
 let lastFocusedMatch = "";
 function revealSearchMatch(force = false): void {
-  const activeMatch = search.activeMatch.value;
+  const activeMatch = previewMatch.value;
   if (!activeMatch) return;
   const matchKey = `${search.query.value}:${search.matchIndex.value}:${activeMatch.pageIndex}:${search.navigationVersion.value}:${zoom.value}`;
   if (!force && matchKey === lastFocusedMatch) return;
@@ -630,8 +681,11 @@ function revealSearchMatch(force = false): void {
   const revealed = address ? pageRendering.reveal(address) : false;
   const mark = holder && searchLocation.mark(holder as HTMLElement, activeMatch.pageIndex);
   if (mark) {
-    if (!revealed && !pageRendering.revealHighlight(activeMatch.pageIndex, mark)) mark.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-    frozenPanes.refresh();
+    const viewport = viewportRef.value;
+    if (!revealed || !previewTargetVisible(mark, viewport)) {
+      if (!pageRendering.revealHighlight(activeMatch.pageIndex, mark)) mark.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+    if (!previewTargetVisible(mark, viewport)) return;
     lastFocusedMatch = matchKey;
     searchLocation.complete(mark);
   }
@@ -639,17 +693,18 @@ function revealSearchMatch(force = false): void {
 const pageRendering = usePageRendering({
   plan, root: containerRef, viewport: viewportRef, pages: () => visiblePages.value,
   frozen: () => effectiveInteraction.value,
-  priority: () => search.activeMatch.value?.pageIndex ?? currentPage.value - 1,
-  focusToken: () => [search.activeMatch.value, search.navigationVersion.value], editorToken: () => editing.active.value,
-  query: () => search.query.value, zoom: () => zoom.value, loading: () => resolvedMessages.value.loading,
-  clear: search.clear, highlight: (element, pageIndex) => { search.apply(element); searchLocation.mark(element, pageIndex); },
+  priority: () => previewMatch.value?.pageIndex ?? currentPage.value - 1,
+  focusToken: () => [previewMatch.value, search.navigationVersion.value], editorToken: () => editing.active.value,
+  query: () => previewQuery.value, zoom: () => zoom.value, loading: () => resolvedMessages.value.loading,
+  clear: search.clear, highlight: (element, pageIndex) => { if (search.visible.value) { search.apply(element); searchLocation.mark(element, pageIndex); } },
+  semanticGeneration: gridSemantics.generation,
   mounted: (holder) => { cells.refresh(holder); frozenPanes.mounted(holder); },
   ready: () => { if (!search.activeMatch.value) lastFocusedMatch = ""; revealSearchMatch(); },
   error: (cause) => { errorMessage.value = cause instanceof Error ? cause.message : String(cause); reportError(errorMessage.value, "render", cause); }
 });
 
 /** 查询清空时移除全部高亮标记 */
-watch(() => search.query.value, (q) => {
+watch(previewQuery, (q) => {
   if (q) return;
   containerRef.value?.querySelectorAll(".mrp-page-holder").forEach((holder) => {
     search.clear(holder as HTMLElement);
@@ -660,13 +715,9 @@ watch(() => search.query.value, (q) => {
 const thumbs = useThumbs(plan, {
   thumbsRoot: thumbsRef,
   visible: showThumbs,
-  renderThumbCanvas: (pageIndex) => {
+  renderThumbCanvas: (page, owner) => {
     try {
-      const page = plan.value!.pages[pageIndex]!;
-      // 画布本身限制到缩略图尺寸；超宽表不能先分配全宽位图再用 CSS 压缩。
-      const dpr = Math.min(0.2, 116 / Math.max(1, page.pageWidthMm * PX_PER_MM));
-      const { canvases } = renderPlanToCanvas(plan.value!, { start: pageIndex, end: pageIndex, dpr });
-      return canvases[0] ?? null;
+      return renderPageThumbnail(page, owner);
     } catch {
       return null; // 无 2D 环境（SSR/测试）：保留占位框
     }
@@ -795,7 +846,7 @@ defineExpose({ ...controller, state });
       :show-import="!!effectiveExcelImport"
       :busy="interactionBlocked || importing || editing.saving.value"
       @goto="gotoPage"
-      @zoom="setZoom"
+      @zoom="setReadingZoom"
       @export="(f) => exportAs(f)"
       @print="print"
       @pdf-window="openPdfWindow"
@@ -842,7 +893,7 @@ defineExpose({ ...controller, state });
       <button type="button" @click="retryPdfFont">{{ resolvedMessages.retry }}</button>
     </div>
     <div v-if="stale" class="mrp-export-notice mrp-stale-snapshot" role="status">
-      <span>{{ resolvedMessages.previousSnapshot }} <span v-if="errorMessage">{{ errorMessage }}</span></span>
+      <span>{{ hasSavedPreview ? savedPreviewMessage : resolvedMessages.previousSnapshot }} <span v-if="errorMessage">{{ errorMessage }}</span></span>
       <button v-if="!loading && !effectiveRefresh.pending" class="mrp-retry" type="button" :disabled="retryingSnapshot" @click="retryRetainedSnapshot">{{ resolvedMessages.retry }}</button>
     </div>
     <div class="mrp-main">
@@ -856,7 +907,7 @@ defineExpose({ ...controller, state });
         @click="cells.onClick"
         @copy="cells.onCopy"
         @paste="cells.onPaste"
-        @scroll.passive="onViewportScroll($event.target as HTMLElement); pageRendering.refreshViewport(); frozenPanes.scroll()"
+        @scroll.passive="onViewportScroll($event.target as HTMLElement); pageRendering.refreshViewport()"
       >
         <div v-if="loading && !plan" class="mrp-state">{{ resolvedMessages.loading }}</div>
         <div v-else-if="errorMessage && !plan" class="mrp-state mrp-error">

@@ -46,25 +46,82 @@ describe("typed business conflict comparison", () => {
     expect(() => createConflictReview(latest, Array(10001).fill(edits[0]))).toThrow(/limit/);
   });
 });
-async function fixture() {
+async function fixture(dynamic = false) {
   let revision = 1;
   const query = vi.fn((_input: ReportLoadContext): ReportQueryResult => ({ datasets: { detail: [{ id: 0, input: revision === 1 ? 10 : 100, output: 2 }] }, revision: `r${revision}`, sourceToken: `t${revision}` }));
   const save = vi.fn<NonNullable<ReportProvider["save"]>>().mockResolvedValueOnce({ revision: "r2", conflicts: [{ editIndex: 0, code: "stale", message: "并发修改" }] }).mockResolvedValue({ revision: "r3", sourceToken: "t3" });
   const provider: ReportProvider = { query, save };
   const template = createTableTemplate({ layout: "wide", columns: [{ field: "id", header: "编号" }, { field: "input", header: "投料", valueType: "number" }, { field: "output", header: "产出", valueType: "number" }, { field: "loss", header: "损耗" }], listOptions: { rowKey: "id", computed: [{ field: "loss", expression: { op: "subtract", args: [{ field: "input" }, { field: "output" }] } }] } });
   const editable = createProviderEditing(provider, { validation: { rules: [{ id: "bounds", field: "output", assert: { field: "output", op: "<=", right: { field: "input" }, valueType: "number" }, message: "产出超限" }] } });
-  const wrapper = mount(ReportPreview, { attachTo: document.body, props: { reportId: "daily", params: { date: "2026-11-01" }, editable, fetcher: createReportSource({ daily: { template, provider } }), height: "500px", autoLoad: false, showExport: false, showPdfWindow: false } });
+  if (dynamic) template.params = [{ field: "plant", defaultValue: "PLANT-A" }];
+  const fetcher = createReportSource({ daily: { template: dynamic ? async () => template : template, provider } });
+  const wrapper = mount(ReportPreview, { attachTo: document.body, props: { reportId: "daily", params: { date: "2026-11-01" }, editable, fetcher, height: "500px", autoLoad: false, showExport: false, showPdfWindow: false } });
   wrappers.add(wrapper); const report = wrapper.vm as unknown as MachReportController;
   await report.reload();
   const body = report.getPlan!()!.pages[0]!.components.findIndex(c => c.table?.role === "body");
   await report.focusCell!({ ...address, componentIndex: body, columnIndex: 1 });
   expect(await report.pasteSelection!("12\t3")).toBe(false);
   revision = 2;
+  if (dynamic) template.params = [{ field: "plant", defaultValue: "PLANT-B" }];
   const reviewButton = () => wrapper.findAll("button").find(b => b.text().includes("核对保存冲突"))!;
   async function open() { await reviewButton().trigger("click"); await vi.waitFor(() => expect(wrapper.findAll(".mrp-conflict-rows li")).toHaveLength(2)); }
   return { wrapper, report, query, save, open, reviewButton };
 }
 describe("preview conflict recovery transaction", () => {
+  it.each([false, true])("keeps each composed report on its accepted query scope (legacy wrapper discards replay: %s)", async discardReplay => {
+    let plant = "A";
+    const query = vi.fn<ReportProvider["query"]>(({ params }) => ({
+      datasets: { detail: [{ id: "same-key", qty: 1 }] }, sourceToken: `token-${params.plant}`
+    }));
+    const save = vi.fn<NonNullable<ReportProvider["save"]>>()
+      .mockResolvedValueOnce({ revision: "stale", conflicts: [{ editIndex: 0, code: "stale", message: "Changed" }] })
+      .mockResolvedValue({ revision: "saved" });
+    const provider = { query, save };
+    const templateQueries: Array<string | undefined> = [];
+    const template = (defaultValue: string) => ({
+      ...createTableTemplate({ listOptions: { rowKey: "id" }, columns: [{ header: "Quantity", field: "qty", valueType: "number", editable: true }] }),
+      params: [{ field: "plant", defaultValue }]
+    });
+    const source = createReportSource({
+      first: { provider, template: ({ params }) => { templateQueries.push(params.plant); return template(plant); } },
+      second: { provider, template: () => template("OTHER") }
+    });
+    const fetcher = discardReplay ? (input: Parameters<typeof source>[0]) => source({ ...input, reportParams: undefined }) : source;
+    const wrapper = mount(ReportPreview, {
+      attachTo: document.body, props: { reportId: ["first", "second"], fetcher, editable: createProviderEditing(provider, { reportId: "first" }), autoLoad: false }
+    });
+    wrappers.add(wrapper);
+    const report = wrapper.vm as unknown as MachReportController;
+    await report.reload();
+    const body = report.getPlan!()!.pages[0]!.components.findIndex(component => component.table?.role === "body");
+    expect(await report.focusCell!({ ...address, componentIndex: body })).toBe(true);
+    expect(await report.pasteSelection!("2")).toBe(false);
+    expect(save.mock.calls[0]?.[0]).toMatchObject({ params: { plant: "A" }, sourceToken: "token-A" });
+    plant = "B";
+    await wrapper.findAll("button").find(button => button.text().includes("核对保存冲突"))!.trigger("click");
+    if (discardReplay) {
+      await vi.waitFor(() => expect(wrapper.find(".mrp-conflict-error").text()).toContain("不同的报表参数"));
+      expect(report.state?.pendingLocalChanges).toBe(true);
+      expect(save).toHaveBeenCalledOnce();
+    } else {
+      await vi.waitFor(() => expect(wrapper.findAll(".mrp-conflict-rows li")).toHaveLength(1));
+      await wrapper.get('.mrp-conflict-rows input[value="local"]').setValue();
+      await wrapper.get(".mrp-conflict-submit").trigger("click");
+      await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      expect(save.mock.calls[1]?.[0]).toMatchObject({ params: { plant: "A" }, sourceToken: "token-A" });
+    }
+    expect(query.mock.calls.map(([input]) => input.params.plant)).toEqual(["A", "OTHER", discardReplay ? "B" : "A", "OTHER"]);
+    expect(templateQueries).toEqual([undefined, undefined]);
+  });
+
+  it("requeries the active plant even if the dynamic template default has since changed", async () => {
+    const f = await fixture(true);
+    const params = { date: "2026-11-01", plant: "PLANT-A" };
+    expect(f.query.mock.calls[0]?.[0].params).toEqual(params);
+    expect(f.save.mock.calls[0]?.[0].params).toEqual(params);
+    await f.open();
+    expect(f.query.mock.calls[1]?.[0].params).toEqual(params);
+  });
   it("dismisses an in-flight recovery when an approved reload replaces its query", async () => {
     const f = await fixture();
     await f.wrapper.setProps({ beforeDiscard: () => true });

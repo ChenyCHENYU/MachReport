@@ -54,4 +54,36 @@ describe("共享单元格边线", () => {
       { kind: "v", pos: 20, from: 0, to: 10 }, { kind: "v", pos: 40, from: 0, to: 10 }
     ]);
   });
+
+  it("sparse overrides match the general shared-edge algorithm, including ties and disabled sides", () => {
+    const width = 17, height = 13, lineWidthPt = 0.7;
+    const overrides = new Map<string, ComponentStyle>([
+      ["0:0", { borderBottom: false, borderRight: false }],
+      ["0:1", { borderTop: true, borderLeft: true, borderColor: "#aa0000" }],
+      ["1:1", { borderTop: true, borderColor: "#00aa00", lineWidthPt: 1.8 }],
+      ["8:4", none],
+      ["12:16", { borderBottom: true, borderRight: false, borderColor: "#0000aa" }]
+    ]);
+    for (const sides of [{}, none, { borderTop: false, borderBottom: false }, { borderRight: false }]) {
+      const component: PlanComponent = { kind: "rect", leftMm: 0, topMm: 0, widthMm: 50, heightMm: 37,
+        style: { ...sides, lineWidthPt }, grid: { cells: Array.from({ length: height }, (_, row) => Array.from({ length: width }, (_, column) => ({ style: overrides.get(`${row}:${column}`) }))),
+          colWidthsMm: Array.from({ length: width }, (_, column) => column + 0.1) } };
+      const dense = { ...component, grid: { ...component.grid!, cells: component.grid!.cells.map(row => row.map(cell => ({ style: { lineWidthPt, ...cell?.style } }))) } };
+      expect(strokes(component)).toEqual(strokes(dense));
+    }
+  });
+
+  it("uses an actual cell's equal-width override before an implicit neighbor on a large sparse sheet", () => {
+    const axes = 2000, color = "#990033";
+    const rows = Array.from({ length: axes }, () => [{ text: "number" }]);
+    const component: PlanComponent = { kind: "rect", leftMm: 0, topMm: 0, widthMm: axes, heightMm: axes,
+      style: { lineWidthPt: 1 }, grid: { cells: rows, colWidthsMm: Array.from({ length: axes }, () => 1) } };
+    component.grid!.cells[1]!.push({ text: "warning", style: { borderColor: color } });
+    const actual = strokes(component);
+    expect(actual.filter(edge => edge.kind === "h" && edge.pos === 1)).toEqual([
+      expect.objectContaining({ from: 0, to: 1 }),
+      { kind: "h", pos: 1, from: 1, to: 2, color, widthPt: 1 },
+      expect.objectContaining({ from: 2, to: axes })
+    ]);
+  });
 });

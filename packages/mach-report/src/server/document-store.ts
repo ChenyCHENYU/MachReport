@@ -198,10 +198,12 @@ export async function writeReportDocument(store: ReportDocumentStore, input: {
     return await store.complete(scope, id, version, manifest.revision, metadata, signal);
   } catch (error) {
     // An uncooperative producer must not delay cancellation; its late result cannot append a page.
-    void Promise.resolve(iterator?.return?.()).catch(() => undefined);
-    await store.fail(scope, id, version, manifest.revision, signal?.aborted
-      ? { code: "cancelled", message: "报表文档生成已取消" }
-      : { code: "generation", message: "报表文档生成失败" }).catch(() => undefined);
+    void Promise.resolve().then(() => iterator?.return?.()).catch(() => undefined);
+    try {
+      await store.fail(scope, id, version, manifest.revision, signal?.aborted
+        ? { code: "cancelled", message: "报表文档生成已取消" }
+        : { code: "generation", message: "报表文档生成失败" });
+    } catch { /* The caller still needs the original generation error if the store is unavailable. */ }
     throw error;
   }
 }

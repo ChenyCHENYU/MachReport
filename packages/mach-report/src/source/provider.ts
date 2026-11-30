@@ -31,6 +31,8 @@ export interface ReportQueryContext {
   queryId?: string;
   reportIds: readonly string[];
   params: Readonly<Record<string, string>>;
+  /** Effective parameters by report occurrence when supplied by the data source. */
+  reportParams?: readonly (Readonly<Record<string, string>> | undefined)[];
   sources: readonly Readonly<ReportQuerySource>[];
 }
 export interface ReportProviderConflict extends Pick<ReportEditConflict, "message" | "currentValue" | "revision"> {

@@ -41,6 +41,17 @@ describe("有界可取消报表任务队列", () => {
     pending.resolve(1); await a.result; await turn();
     expect(await queue.enqueue(() => 3, { id: "a" }).result).toBe(3);
   });
+  it("结算成功或失败的结果前归还执行槽位和任务 ID", async () => {
+    const queue = createReportTaskQueue({ concurrency: 1, maxQueued: 0 });
+    const first = queue.enqueue(() => 1, { id: "daily" });
+    expect(await first.result).toBe(1);
+    expect(queue.active).toBe(0);
+    const reason = new Error("报表生成失败");
+    const failing = queue.enqueue(() => { throw reason; }, { id: "daily" });
+    await expect(failing.result).rejects.toBe(reason);
+    expect(queue.active).toBe(0);
+    expect(await queue.enqueue(() => 2, { id: "daily" }).result).toBe(2);
+  });
   it("关闭取消排队任务并拒绝新任务，默认允许运行任务完成", async () => {
     const queue = createReportTaskQueue(); const pending = deferred<number>();
     const a = queue.enqueue(() => pending.promise);

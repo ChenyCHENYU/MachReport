@@ -34,7 +34,7 @@ export type { ReportExportExecutionOptions, ReportExportDecision, ReportExportTh
 export * from "./print-calibration";
 export { preparePrintResources, ReportPrintResourceError } from "./print-resources";
 export type { ReportCellSelection, ReportFieldTarget } from "./composables/useCellSelection";
-export * from "./composables/usePageWindow";
+export { usePageWindow } from "./composables/usePageWindow";
 export * from "./composables/useZoom";
 export * from "./composables/usePrintExport";
 export { default as ReportExportMenu } from "./ReportExportMenu.vue";

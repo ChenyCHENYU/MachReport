@@ -1,6 +1,7 @@
 /** Use document order at grid boundaries, including Safari configurations that skip buttons. */
-export function focusAdjacentControl(current: HTMLElement, backwards: boolean): boolean {
+export function focusAdjacentControl(current: HTMLElement, backwards: boolean, skipDescendants = false): boolean {
   const candidates = [...current.ownerDocument.querySelectorAll<HTMLElement>("a[href],button,input,textarea,select,[tabindex]:not([tabindex='-1'])")]
+    .filter(element => !skipDescendants || element === current || !current.contains(element))
     .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled,[hidden],input[type='hidden']") && !element.closest("[inert],[aria-hidden='true']") && element.getClientRects().length > 0)
     .map((element, order) => ({ element, order }))
     .sort((a, b) => (a.element.tabIndex || Infinity) - (b.element.tabIndex || Infinity) || a.order - b.order);

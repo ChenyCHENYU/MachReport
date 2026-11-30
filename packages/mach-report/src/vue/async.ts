@@ -7,8 +7,8 @@ import { machReportPlugin, type MachReportPluginOptions } from "./plugin";
  * 拆为独立 chunk，路由级按需加载：
  *
  * ```ts
- * import AsyncMachReportPlugin, { preloadMachReport } from "@agile-team/mach-report/vue/async";
- * app.use(AsyncMachReportPlugin, { reports: { outbound: { template, load } } });
+ * import AsyncMachReportPlugin, { defineMachReportConfig, preloadMachReport } from "@agile-team/mach-report/vue/async";
+ * app.use(AsyncMachReportPlugin, { reports: { outbound: { template, load } }, config: defineMachReportConfig({ defaults: { showSettings: true } }) });
  * void preloadMachReport(); // 可选：路由 hover 时预取
  * // 模板：<MachReportPreview report-id="X" />
  * ```
@@ -16,6 +16,9 @@ import { machReportPlugin, type MachReportPluginOptions } from "./plugin";
 
 /** 全局异步组件（懒加载 ReportPreview 及其引擎分片；与主插件同源共享） */
 export { MachReportPreview } from "./plugin";
+export type { MachReportPluginOptions } from "./plugin";
+export { defineMachReportConfig, defineMachReportPreset, type MachReportConfig, type MachReportConfigInput, type MachReportPreset } from "./config-definition";
+export type { MachReportDefaults } from "./config";
 
 /** 预取组件分片（路由 hover / 空闲时调用，正式渲染零等待） */
 export function preloadMachReport(): Promise<unknown> {

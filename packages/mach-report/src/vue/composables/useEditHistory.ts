@@ -1,4 +1,4 @@
-import { computed, shallowRef, triggerRef, watch, type Ref } from "vue";
+import { computed, shallowRef, toRaw, triggerRef, watch, type Ref } from "vue";
 import {
   applyReportCellEditBatch, applyReportEditResult, createReportCellEditBatch,
   createReportCellResolver, ReportCellEditError,
@@ -13,6 +13,7 @@ import { resolveCellField } from "../cell-field";
 import { assertRecalculationReady, createEditAddressResolver, prepareCurrentTransaction, prepareHistoryTransaction, type EditTransaction, type HistoryEditTarget, type EditAddressResolver } from "./edit-recalculation";
 import { createBoundedEditHistory, editHistoryLimits, mergeEditDifferences } from "./edit-history-state";
 import { createProviderEditingScope } from "../provider-editing-scope";
+import { captureSavedPreviewEvidence, captureSavedPreviewReceipt, type SavedPreviewEvidence } from "./saved-preview-freshness";
 
 export interface EditHistoryHost {
   plan: Ref<RenderPlan | null>;
@@ -21,12 +22,16 @@ export interface EditHistoryHost {
   blocked(): boolean;
   onChange(edit: ReportCellEdit): void;
   onError(message: string, cause: unknown): void;
+  onSavedPreviewUnavailable?(plan: RenderPlan, evidence: SavedPreviewEvidence, cause?: unknown): void;
   errorMessage?(cause: unknown): string;
   addressResolver?(plan: RenderPlan): EditAddressResolver;
 }
 export class ReportEditConflictError extends Error {
   constructor(public readonly conflicts: readonly ReportEditConflict[]) { super(conflicts.map((item) => item.message).join("；")); this.name = "ReportEditConflictError"; }
 }
+interface EditLease { current(): boolean; sameSnapshot(): boolean }
+type EditAction = NonNullable<ReportEditOperation["action"]>;
+type EditOperation = ReportEditOperation & { action: EditAction };
 
 function newRequestId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `mr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -114,8 +119,11 @@ export function useEditHistory(host: EditHistoryHost) {
       if (operation.signal.aborted) return;
     }
   }
-  function publish(plan: RenderPlan, batch: ReportEditBatch, result: void | ReportEditResult, action: NonNullable<ReportEditOperation["action"]>, persisted: boolean, limits: ReturnType<typeof editHistoryLimits>, prepared?: ReportPreparedEdit): void {
-    host.plan.value = prepared ? prepared.commit(result) : applyReportEditResult(applyReportCellEditBatch(plan, batch), batch, result);
+  function publish(plan: RenderPlan, batch: ReportEditBatch, action: EditAction, persisted: boolean, limits: ReturnType<typeof editHistoryLimits>): boolean {
+    const currentGeneration = generation;
+    host.plan.value = plan;
+    const published = host.plan.value;
+    if (generation !== currentGeneration || toRaw(published) !== toRaw(plan)) return false;
     changes.value.push(...batch.edits); triggerRef(changes);
     mergeEditDifferences(net, batch.edits);
     netDifferences.value = [...net.values()];
@@ -126,11 +134,11 @@ export function useEditHistory(host: EditHistoryHost) {
     if (action === "edit") { retained.append(batch.edits, limits); triggerRef(historyState); }
     clearPending(batch.edits);
     retry = null;
-    const currentGeneration = generation;
     for (const edit of batch.edits) {
-      if (generation !== currentGeneration) break;
-      host.onChange(cloneReportSnapshot(edit));
+      if (generation !== currentGeneration || host.plan.value !== published) break;
+      try { host.onChange(cloneReportSnapshot(edit)); } catch { /* Observers do not own an already published edit. */ }
     }
+    return generation === currentGeneration && host.plan.value === published;
   }
   function retainRequestId(plan: RenderPlan, batch: ReportEditBatch, action: NonNullable<ReportEditOperation["action"]>): void {
     const signature = JSON.stringify([action, batch.edits]);
@@ -163,6 +171,16 @@ export function useEditHistory(host: EditHistoryHost) {
     rememberPending(batch, issues);
     return new ReportEditConflictError(issues);
   }
+  function requireSavedRefresh(plan: RenderPlan, batch: ReportEditBatch, receipt: ReturnType<typeof captureSavedPreviewReceipt>, cause?: unknown): false {
+    retry = null;
+    clearPending(batch.edits);
+    try { host.onSavedPreviewUnavailable?.(plan, captureSavedPreviewEvidence(batch.edits, receipt), cause); } catch { /* The receipt remains acknowledged if a UI observer fails. */ }
+    return false;
+  }
+  function commitProjection(plan: RenderPlan, batch: ReportEditBatch, result: void | ReportEditResult, prepared?: ReportPreparedEdit): RenderPlan {
+    if (prepared) return prepared.commit(result);
+    return applyReportEditResult(applyReportCellEditBatch(plan, batch), batch, result);
+  }
   watch(() => {
     const option = options();
     return [option?.history?.maxSteps, option?.history?.maxBytes] as const;
@@ -184,7 +202,38 @@ export function useEditHistory(host: EditHistoryHost) {
     }
     if (!operation.signal.aborted) assertReportValidation(validationIssues.value, option.validation?.warningPolicy);
   }
-  async function execute(inputs: readonly ReportCellInput[] | HistoryEditTarget, action: NonNullable<ReportEditOperation["action"]>): Promise<boolean> {
+  async function saveTransaction(plan: RenderPlan, transaction: EditTransaction, option: ReportEditingOptions, operation: EditOperation, lease: EditLease): Promise<boolean> {
+    const { batch, contexts } = transaction;
+    await validate(batch, option, operation);
+    if (!lease.current()) return false;
+    allowed(plan, batch, option, contexts);
+    const preparing = transaction.prepared ? undefined : prepareCurrentTransaction(plan, batch, operation.signal);
+    if (preparing) transaction.prepared = await preparing;
+    if (!lease.current()) return false;
+    allowed(plan, batch, option, contexts);
+    await validateCandidate(transaction, plan, option, operation);
+    return lease.current() && publishAfterSave(plan, transaction, option, operation, lease);
+  }
+  async function publishAfterSave(plan: RenderPlan, transaction: EditTransaction, option: ReportEditingOptions, operation: EditOperation, lease: EditLease): Promise<boolean> {
+    const { batch, contexts, prepared } = transaction;
+    const result = await persist(batch, option, operation);
+    if (!lease.current()) return false;
+    const written = !!(option.save || option.saveBatch) && !result?.conflicts?.length;
+    const receipt = written ? captureSavedPreviewReceipt(result) : undefined;
+    const recover = (cause?: unknown) => receipt && lease.sameSnapshot() ? requireSavedRefresh(plan, batch, receipt, cause) : false;
+    try {
+      assertSaveResult(batch, result);
+      allowed(plan, batch, option, contexts);
+      const next = prepared?.commitAsync ? await prepared.commitAsync(result) : commitProjection(plan, batch, result, prepared);
+      if (!lease.current()) return recover();
+      if (prepared?.commitAsync) allowed(plan, batch, option, contexts);
+      return publish(next, batch, operation.action, written, historyLimits);
+    } catch (cause) {
+      if (receipt && lease.sameSnapshot()) return recover(cause);
+      throw cause;
+    }
+  }
+  async function execute(inputs: readonly ReportCellInput[] | HistoryEditTarget, action: EditAction): Promise<boolean> {
     const plan = host.plan.value;
     const option = options();
     if (!plan || !option || host.blocked()) return false;
@@ -194,7 +243,9 @@ export function useEditHistory(host: EditHistoryHost) {
     saving.value = true;
     lastError.value = null;
     validationIssues.value = [];
-    const isCurrent = () => controller === current && !current.signal.aborted && host.plan.value === plan && host.options.value !== false;
+    const sameSnapshot = () => currentGeneration === generation && host.plan.value === plan;
+    const isCurrent = () => sameSnapshot() && controller === current && !current.signal.aborted && host.options.value !== false;
+    const lease = { current: isCurrent, sameSnapshot };
     let attempted: ReportEditBatch | null = null;
     try {
       historyLimits = editHistoryLimits(option.history);
@@ -210,23 +261,9 @@ export function useEditHistory(host: EditHistoryHost) {
       retainRequestId(plan, batch, action);
       allowed(plan, batch, option, contexts);
       const query = host.query?.();
-      const operation: ReportEditOperation = { signal: current.signal, requestId: batch.requestId, action,
+      const operation: EditOperation = { signal: current.signal, requestId: batch.requestId, action,
         ...(query ? { query: cloneReportSnapshot(query) } : {}) };
-      await validate(batch, option, operation);
-      if (!isCurrent()) return false;
-      allowed(plan, batch, option, contexts);
-      const preparing = transaction.prepared ? undefined : prepareCurrentTransaction(plan, batch, current.signal);
-      if (preparing) transaction.prepared = await preparing;
-      if (!isCurrent()) return false;
-      allowed(plan, batch, option, contexts);
-      await validateCandidate(transaction, plan, option, operation);
-      if (!isCurrent()) return false;
-      const result = await persist(batch, option, operation);
-      if (!isCurrent()) return false;
-      assertSaveResult(batch, result);
-      allowed(plan, batch, option, contexts);
-      publish(plan, batch, result, action, !!(option.save || option.saveBatch), historyLimits, transaction.prepared);
-      return currentGeneration === generation;
+      return await saveTransaction(plan, transaction, option, operation, lease) && currentGeneration === generation;
     } catch (cause) {
       if (!isCurrent()) return false;
       reportFailure(retainFailure(cause, attempted));

@@ -187,6 +187,7 @@ export function usePrintExport(
   let xlsxInFlight: { plan: RenderPlan; epoch: number; promise: Promise<void>; token: object } | null = null;
   /** 图片导出 in-flight 共享（多页 toBlob 编码不重复触发） */
   let imageInFlight: { plan: RenderPlan; epoch: number; promise: Promise<void>; token: object } | null = null;
+  const markupInFlight = new Map<"html" | "word", { plan: RenderPlan; epoch: number; promise: Promise<void> }>();
 
   function isActive(p: RenderPlan, epoch: number): boolean {
     return !disposed && plan.value === p && planEpoch === epoch;
@@ -458,12 +459,9 @@ export function usePrintExport(
     return promise;
   }
 
-  async function exportMarkup(format: "html" | "word"): Promise<void> {
-    const p = plan.value;
-    if (disposed || !p || !p.pages.length) return;
-    const epoch = planEpoch;
-    const token = beginBusy(p, epoch, format === "word" ? "Word" : "HTML");
-    const run = busyTasks.get(token)!.run;
+  async function encodeMarkup(format: "html" | "word", p: RenderPlan, epoch: number, token: object): Promise<void> {
+    const run = busyTasks.get(token)?.run;
+    if (!run) return;
     try {
       const chunks: string[] = [];
       for (const [index, page] of p.pages.entries()) {
@@ -481,10 +479,24 @@ export function usePrintExport(
       if (isActive(p, epoch)) hooks.onError(error instanceof Error ? `导出失败: ${error.message}` : "导出失败", "export");
     } finally { endBusy(token); }
   }
-  async function exportPreparedWord(): Promise<void> { await exportMarkup("word"); }
+
+  function exportMarkup(format: "html" | "word"): Promise<void> {
+    const p = plan.value;
+    if (disposed || !p || !p.pages.length) return Promise.resolve();
+    const epoch = planEpoch;
+    const current = markupInFlight.get(format);
+    if (current?.plan === p && current.epoch === epoch) return current.promise;
+    // Register before reporting progress or rendering a small report synchronously.
+    const promise = Promise.resolve().then(() => encodeMarkup(format, p, epoch, token)).finally(() => {
+      if (markupInFlight.get(format)?.promise === promise) markupInFlight.delete(format);
+    });
+    markupInFlight.set(format, { plan: p, epoch, promise });
+    const token = beginBusy(p, epoch, format === "word" ? "Word" : "HTML");
+    return promise;
+  }
   function print(): Promise<void> { return afterOutputReady(printPrepared); }
   function exportImages(): Promise<void> { return afterOutputReady(exportPreparedImages); }
-  function exportWord(): Promise<void> { return afterOutputReady(exportPreparedWord); }
+  function exportWord(): Promise<void> { return afterOutputReady(() => exportMarkup("word")); }
 
   async function exportPreparedAs(format: string): Promise<void> {
     const p = plan.value;
@@ -502,7 +514,7 @@ export function usePrintExport(
       return;
     }
     if (format === "word" || format === "doc") {
-      await exportPreparedWord();
+      await exportMarkup("word");
       return;
     }
     if (format !== "html") {

@@ -5,7 +5,8 @@ import { MachReportError } from "./errors";
 import { cloneReportSnapshot } from "./snapshot";
 import { assertProviderSaveResult } from "./provider-save-result";
 import { observeOutput } from "../output/progress";
-import { registerProviderEditing } from "./provider-editing-scope";
+import { attachProviderSaveBaseline, registerProviderEditing } from "./provider-editing-scope";
+import { reportOccurrenceScope, reportTableScopePrefix } from "../source/report-identity";
 
 type Current<T> = T | (() => T);
 export interface ProviderEditingOptions extends Pick<ReportEditingOptions, "canEdit" | "readOnlyReason" | "history" | "fields" | "validate" | "validation" | "validateBatch" | "requireSource"> {
@@ -27,6 +28,22 @@ function metadata(value: Current<string | undefined> | undefined, edits: readonl
   if (automatic) return latest ?? source?.[field] ?? commonSource(edits, field) ?? value;
   return commonSource(edits, field) ?? latest ?? value ?? source?.[field];
 }
+function queryParams(query: ReportEditOperation["query"], reportId: string): Readonly<Record<string, string>> {
+  if (!query) return {};
+  const index = query.reportIds.indexOf(reportId);
+  if (!query.reportParams || index < 0) return query.params;
+  if (index !== query.reportIds.lastIndexOf(reportId)) throw new MachReportError("config", "重复报表的业务保存需要指定参数或由统一保存回调确定来源");
+  return query.reportParams[index] ?? query.params;
+}
+function assertComposedRoute(query: ReportEditOperation["query"], reportId: string, edits: readonly ReportCellEdit[]): void {
+  if (!query?.reportParams || query.reportIds.length < 2 || !edits.length) return;
+  function belongs(edit: ReportCellEdit, index: number): boolean {
+    return edit.table ? edit.table.id.startsWith(reportTableScopePrefix(index, reportId))
+      : edit.source?.sourceScope === reportOccurrenceScope(index, reportId);
+  }
+  const index = query.reportIds.findIndex((id, position) => id === reportId && belongs(edits[0]!, position));
+  if (index < 0 || edits.some(edit => !belongs(edit, index))) throw new ReportCellEditError("atomic");
+}
 function queryBinding(options: ProviderEditingOptions, operation: ReportEditOperation, edits: readonly ReportCellEdit[]) {
   const query = operation.query;
   const automatic = options.reportId === undefined;
@@ -34,9 +51,10 @@ function queryBinding(options: ProviderEditingOptions, operation: ReportEditOper
   const reportId = options.reportId === undefined ? query!.reportIds[0]! : current(options.reportId);
   if (!reportId.trim()) throw new MachReportError("config", "业务保存缺少报表 ID");
   if (automatic && new Set(edits.map(edit => edit.source?.sourceScope)).size > 1) throw new ReportCellEditError("atomic");
-  const params = { ...current(options.params ?? query?.params ?? {}) };
+  assertComposedRoute(query, reportId, edits);
   const sources = query?.sources.filter(source => source.reportId === reportId) ?? [];
   const source = sources.length === 1 ? sources[0] : undefined;
+  const params = { ...(options.params === undefined ? queryParams(query, reportId) : current(options.params)) };
   return { reportId, params, source, automatic,
     identity: JSON.stringify([reportId, params, query?.queryId, query?.sources]) };
 }
@@ -63,10 +81,13 @@ export function createProviderEditing(provider: ReportProvider, options: Provide
     const currentGeneration = ++generation;
     if (identity !== queryIdentity) { queryIdentity = identity; revision = undefined; sourceToken = undefined; }
     if (options.requireSource !== false && batch.edits.some((edit) => !edit.source)) throw new ReportCellEditError("missing");
+    const edits = cloneReportSnapshot(batch.edits);
+    const expectedRevision = metadata(options.expectedRevision, batch.edits, "revision", revision, source, automatic);
+    const expectedToken = metadata(options.sourceToken, batch.edits, "sourceToken", sourceToken, source, automatic);
+    const baseline = { reportId, params: { ...params }, revision: expectedRevision, sourceToken: expectedToken };
     const result = await provider.save!({ reportId, params, signal: operation.signal,
-      requestId: batch.requestId, action: operation.action, edits: cloneReportSnapshot(batch.edits),
-      expectedRevision: metadata(options.expectedRevision, batch.edits, "revision", revision, source, automatic),
-      sourceToken: metadata(options.sourceToken, batch.edits, "sourceToken", sourceToken, source, automatic)
+      requestId: batch.requestId, action: operation.action, edits,
+      expectedRevision, sourceToken: expectedToken
     });
     if (operation.signal.aborted) throw operation.signal.reason ?? new DOMException("Aborted", "AbortError");
     assertProviderSaveResult(result, batch.edits.length);
@@ -77,7 +98,7 @@ export function createProviderEditing(provider: ReportProvider, options: Provide
       ...(conflict.currentValue === undefined ? {} : { currentValue: conflict.currentValue }),
       revision: conflict.revision ?? result.revision }));
     remember(result, identity, currentGeneration);
-    return { revision: result.revision, sourceToken: result.sourceToken, conflicts };
+    return attachProviderSaveBaseline({ revision: result.revision, sourceToken: result.sourceToken, conflicts }, baseline);
   }
   const editing: ReportEditingOptions = {
     requireSource: options.requireSource ?? true,

@@ -113,7 +113,7 @@ const detailTemplate = createTableTemplate({
 | 列 / `listOptions.headerAlign` | 表头独立对齐；标准明细默认 center，不随内容自动对齐 |
 | 列 / `listOptions.headerStyle` | 表头独立样式，列级覆盖整表；表头字号参与真实折行与行高测量 |
 | 列 `semanticRole` | auto模式中 identifier/dimension/date/measure居中，text居左；显式align优先 |
-| `listOptions.rowKey / revisionField / sourceTokenField` | 来源字段，随生成单元格的 `source` 传递；不得使用显示行号替代 |
+| `listOptions.rowKey / revisionField / sourceTokenField` | 分别声明业务行键、修订号和来源令牌。修订或令牌显式绑定为列时只读，编辑回执更新后随模板排版 |
 | `listOptions.headerGrid` | 重复多层合并表头，通常由Excel绑定生成；列数与列宽须一致 |
 
 输入不被修改；非法尺寸、无可用空间或 page 固定列溢出同步抛错。标题只在首段显示。wide 默认以 100% 预览，横向滚动查看完整列，纵向分段保持窗口化；普通 page 沿用纸张分页与重复表头策略。自由布局继续用 `createTemplate()`。

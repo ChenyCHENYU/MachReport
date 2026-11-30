@@ -50,6 +50,11 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
     let reject!: (reason: unknown) => void;
     const result = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
     const clean = () => { request.signal?.removeEventListener("abort", externalAbort); ids.delete(id); };
+    const release = () => {
+      running.delete(entry);
+      clean();
+      drain();
+    };
     const cancel = (reason?: unknown) => {
       if (status !== "queued" && status !== "running") return;
       const queued = status === "queued";
@@ -74,10 +79,20 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
       start: () => {
         if (status !== "queued") return;
         status = "running"; running.add(entry);
-        Promise.resolve().then(() => { throwIfAborted(controller.signal); return run({ taskId: id, signal: controller.signal, reportProgress, onEvent }); }).then(
-          (value) => { if (status === "running") { status = "completed"; resolve(value); } },
-          (error) => { if (status === "running") { status = "failed"; reject(error); } }
-        ).finally(() => { running.delete(entry); clean(); drain(); });
+        void Promise.resolve().then(() => { throwIfAborted(controller.signal); return run({ taskId: id, signal: controller.signal, reportProgress, onEvent }); }).then(
+          (value) => {
+            release();
+            if (status !== "running") return;
+            status = "completed";
+            resolve(value);
+          },
+          (error) => {
+            release();
+            if (status !== "running") return;
+            status = "failed";
+            reject(error);
+          }
+        );
       }
     };
     ids.add(id); request.signal?.addEventListener("abort", externalAbort, { once: true });

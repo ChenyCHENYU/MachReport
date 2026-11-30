@@ -116,6 +116,23 @@ test.describe("MachReport example 真浏览器渲染", () => {
     await expect(page.locator(".mrp-pageinfo")).toHaveText(/2 \/ \d+/);
   });
 
+  test("多页普通预览在末页保留原生向下翻屏", async ({ page }) => {
+    await page.goto("http://localhost:8610");
+    await expect(page.getByText("产品出库单")).toBeVisible();
+    const viewport = page.locator(".mrp-body");
+    await viewport.evaluate(element => { element.style.maxHeight = "220px"; });
+    const info = page.locator(".mrp-pageinfo");
+    const count = Number((await info.innerText()).split("/")[1]);
+    expect(count).toBeGreaterThan(1);
+    await viewport.press("End");
+    await expect(info).toHaveText(`${count} / ${count}`);
+    const start = await viewport.evaluate(element => element.scrollTop);
+    expect(await viewport.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeGreaterThan(100);
+    await viewport.press("PageDown");
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeGreaterThan(start);
+    await expect(info).toHaveText(`${count} / ${count}`);
+  });
+
   test("预览搜索：命中跳页并高亮", async ({ page }) => {
     await page.goto("http://localhost:8610");
     await expect(page.getByText("产品出库单")).toBeVisible({ timeout: 10000 });

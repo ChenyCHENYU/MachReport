@@ -27,7 +27,7 @@ export type { ReportPageFlow, ReportFlowBand } from "./flow";
 import { paginateFlowPage } from "./flow-layout";
 import { templateRequiresRecalculation } from "./template-calculations";
 import { mergeComponentStyles, resolveFontSize } from "../render/style";
-import { resolveListAutoAlignment, listCellText as cellText, resolveListHeaderStyle, listTreeIndent, applyListTreeMetadata } from "./list-cell";
+import { resolveListAutoAlignment, listCellText as cellText, resolveListHeaderStyle, listTreeIndent, applyListTreeMetadata, isListReceiptField } from "./list-cell";
 import type { ReportTemplateRepeat } from "../schema/component-binding";
 import { repeatTemplatePages } from "./record-pages";
 import { PaginateCellLimitError, PaginatePageLimitError } from "./pagination-errors";
@@ -174,6 +174,7 @@ interface ListInterning {
   ruleStyles: Array<Array<Record<"left" | "center" | "right", ComponentStyle>> | undefined>;
   textMetrics: WeakMap<ComponentStyle, CellTextMetrics>;
   numberFormats: Array<string | undefined>;
+  receiptColumns: boolean[];
   derivedFields: Set<string>;
   tree?: { list: ListComponent; rows: WeakMap<DataRow, TreeRow> };
   matrix?: MatrixLayoutMetadata;
@@ -289,6 +290,7 @@ function* iterateListInterning(list: ListComponent, measurer: TextMeasurer, rows
     ruleStyles,
     textMetrics: new WeakMap(),
     numberFormats: list.columns.map((column) => toExcelNumberFormat(column.format)),
+    receiptColumns: list.columns.map(column => isListReceiptField(list, column.field)),
     derivedFields: new Set(list.computed?.map((field) => field.field)),
     borderStyle,
     headerHeightMm: headerGrid.rowHeightsMm!.reduce((sum, height) => sum + height, 0),
@@ -364,7 +366,7 @@ function buildRowGridFast(
     applyCellEditMetadata(cell, col, inter.numberFormats[i]);
     applyTreeCellMetadata(cell, col, inter, treeRow, indentMm);
     if (inter.derivedFields.has(col.field)) { cell.derived = true; cell.editable = false; }
-    if (!visible) cell.editable = false;
+    if (!visible || inter.receiptColumns[i]) cell.editable = false;
     cells[i] = cell;
   }
   return {

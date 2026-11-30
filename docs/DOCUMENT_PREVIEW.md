@@ -34,15 +34,17 @@ const window = await source.load({ fromPage: 0, limit: 3, signal })
 | 行为 | 约束 |
 | --- | --- |
 | 窗口和缓存 | 每次最多请求3页、8MB；最多缓存7页、16MB，LRU淘汰。以上按JSON字节计量，不等同进程堆大小；清单另有1MB边界，文档页数最多100000 |
-| 加载与取消 | 新跳转替换旧请求；忽略signal的迟到响应不能提交。共享读请求按订阅者管理取消，卸载清理缓存及在途读取 |
-| 版本变化 | 切换版本/身份、修订回退或终态变化会拒绝；明确刷新后重新打开。失败保留上次成功页面及页码 |
-| 生成状态 | building只展示已提交页及刷新入口；failed仍可检查已提交页。两种状态均不提供完整导出 |
+| 加载与取消 | 新跳转替换旧请求，忽略 signal 的迟到响应不能提交。读取失败时保留上次成功页面，点击提示中的按钮可按已固定版本重试目标页。卸载清理缓存及在途读取 |
+| 版本变化 | 切换版本或身份、修订回退、终态变化会拒绝。点击「刷新文档」重新读取当前版本，并从第一页打开 |
+| 生成状态 | building 展示已提交页及刷新入口，从 0 页刷新到有内容时直接显示第一页。failed 仍可检查已提交页。两种状态均不提供完整导出 |
 | 完整导出 | 可选 `export({version,format,signal})` 返回标准 `ReportRuntimeExportResult`，仅PDF/XLSX；检查格式、MIME、统计和完整页数。没有该回调或尚无页面时不显示出口 |
 | 当前页交互 | 只读，不提供局部计划的编辑/导入/打印/完整搜索，避免把单页当作整个报表；缩放与底部全局页码沿用原预览 |
 
 完整文件在后端编码，返回的 `stats.pages` 必须等于清单的完整页数。宿主必须确保导出使用请求的不可变版本；页数相等不能代替服务器上的版本校验。组件不会为了下载而先把全部页加载到浏览器，也不会把局部计划交给普通预览的默认导出。
 
-实例暴露 `gotoPage(一基页码)`、`reload()`、`cancel()`、`export('pdf'|'xlsx')` 和只读 `state`。`export()` 返回验证后的结果，界面菜单负责下载。`loaded` 回传清单副本，`error` 回传可展示的错误，`exported` 回传完整输出。文案复用 `messages` 和配置中心，可覆盖 `documentBuilding/documentComplete/documentFailed/documentRefresh/documentLoading/documentCancel/documentFullExport`。
+报表视口内的 Page Up、Page Down、Home 和 End 可切换文档页。在当前页已经达到对应页码边界时，按键保留浏览器的滚动行为。导出菜单使用自身的键盘导航。
+
+实例暴露 `gotoPage(一基页码)`、`reload()`、`cancel()`、`export('pdf'|'xlsx')` 和只读 `state`。`export()` 返回验证后的结果，界面菜单负责下载。`loaded` 回传清单副本，`error` 回传可展示的错误，`exported` 回传完整输出。文案复用 `messages` 和配置中心，可覆盖 `documentBuilding/documentComplete/documentFailed/documentRefresh/documentLoading/documentCancel/documentFullExport`，重试按钮使用可选的 `documentRetryPage`（支持 `{page}` 占位符）。
 
 这减少传输与前端计划常驻量。输入获取、聚合、矩阵和最终文件编码仍受各自预算约束，不代表后端可以无界输入或无限制生成。
 

@@ -1,8 +1,10 @@
 import { getCurrentScope, nextTick, onScopeDispose, shallowRef, watch, type Ref } from "vue";
 import { formatReportClipboard, parseReportClipboard, ReportCellEditError, type PlanComponent, type RenderPlan, type ReportCellAddress, type ReportCellEdit, type ReportCellInput } from "@agile-team/mach-report";
-import { reportCellAddress } from "./useCellEditing";
+import { reportCellAddress, type EditorNavigationKey } from "./useCellEditing";
 import { selectionAddressResolver, selectionCoordinate } from "./selection-grid";
 import { focusAdjacentControl } from "./focus-order";
+import { previewTargetVisible } from "./preview-target";
+import type { usePreviewGridSemantics } from "./preview-grid-semantics";
 import { createSelectionIndex } from "./selection-index";
 import { getDomCellAddress, type DomCellAddress } from "../../render/dom-cell-address";
 
@@ -11,13 +13,16 @@ export interface ReportFieldTarget { field: string; datasetId?: string; rowKey?:
 interface SelectionHost {
   plan: Ref<RenderPlan | null>;
   root: Ref<HTMLElement | null>;
+  viewport?: Ref<HTMLElement | null>;
+  currentPage?(): number;
+  gridSemantics?: ReturnType<typeof usePreviewGridSemantics>;
   enabled(): boolean;
   /** 选区分析可独立于编辑启用；省略时保持已有 enabled 的编辑语义。 */
   editable?(): boolean;
   busy(): boolean;
   differences(): readonly ReportCellEdit[];
   gotoPage(page: number): void;
-  ensureVisible?(address: ReportCellAddress): void;
+  ensureVisible?(address: ReportCellAddress): boolean | void;
   located?(address: ReportCellAddress, source: "cell" | "field"): void;
   edit(cell: HTMLElement): Promise<void>;
   apply(inputs: readonly ReportCellInput[]): Promise<boolean>;
@@ -30,10 +35,15 @@ interface SelectionHost {
 function selector(address: ReportCellAddress): string {
   return `[data-page="${address.pageIndex + 1}"] [data-mr-component-index="${address.componentIndex}"] td[data-mr-row-index="${address.rowIndex}"][data-mr-column-index="${address.columnIndex}"]`;
 }
+function exposedCell(cell: HTMLElement | null | undefined, revealed: boolean | void): HTMLElement | undefined {
+  if (!cell) return;
+  if (!revealed) cell.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  if (previewTargetVisible(cell, cell.closest<HTMLElement>(".mrp-body"))) return cell;
+}
 interface SelectionBounds { grid: string; minRow: number; maxRow: number; minColumn: number; maxColumn: number; focusKey: string; origin?: PlanComponent["table"] }
 interface TableAddress { pageIndex: number; componentIndex: number }
 interface TableCoordinates { grid: string; rowOffset: number; columns?: readonly number[]; missingColumn: number }
-interface CellPaint { row: number; column: number; key: string; token?: DomCellAddress; role?: string; selected?: boolean; focused?: boolean; modified?: boolean }
+interface CellPaint { row: number; column: number; key: string; token?: DomCellAddress; semantics?: object; role?: string; selected?: boolean; focused?: boolean; modified?: boolean }
 function addressKey(address: ReportCellAddress): string {
   return `${address.pageIndex}:${address.componentIndex}:${address.rowIndex}:${address.columnIndex}`;
 }
@@ -145,17 +155,25 @@ export function useCellSelection(host: SelectionHost) {
     const component = plan?.pages[base.pageIndex]?.components[base.componentIndex];
     const role = component?.table?.role === "header" ? "columnheader" : "gridcell";
     const coordinates = bounds ? tableCoordinates(base, component, bounds) : null;
-    setAttributeIfChanged(table, "role", "grid");
-    for (const row of table.rows) for (const cell of row.cells) {
-      const state = cellPaint(cell, base);
-      if (!state) continue;
-      paintCell(cell, state, role, insideBounds(state, coordinates, bounds), bounds?.focusKey === state.key, modifiedKeys.size > 0 && modifiedKeys.has(state.key));
+    const semantics = host.gridSemantics, fragment = semantics?.register(table, base, component);
+    if (!fragment) setAttributeIfChanged(table, "role", "grid");
+    for (const row of table.rows) {
+      if (fragment) semantics!.describeRow(row, fragment);
+      for (const cell of row.cells) {
+        const state = cellPaint(cell, base);
+        if (!state) continue;
+        if (fragment && state.semantics !== fragment) {
+          semantics!.describeCell(cell, fragment, state.column);
+          state.semantics = fragment;
+        }
+        paintCell(cell, state, role, insideBounds(state, coordinates, bounds), bounds?.focusKey === state.key, modifiedKeys.size > 0 && modifiedKeys.has(state.key));
+      }
     }
   }
-  function currentFocus(intent: number, plan: RenderPlan, root: HTMLElement | null): boolean {
-    return !disposed && intent === focusGeneration && host.plan.value === plan && host.root.value === root;
+  function currentFocus(intent: number, plan: RenderPlan, root: HTMLElement | null, ownsFocus?: () => boolean): boolean {
+    return !disposed && intent === focusGeneration && host.plan.value === plan && host.root.value === root && (ownsFocus?.() ?? true);
   }
-  async function locateCell(address: ReportCellAddress, extend: boolean, source: "cell" | "field"): Promise<boolean> {
+  async function locateCell(address: ReportCellAddress, extend: boolean, source: "cell" | "field", ownsFocus?: () => boolean): Promise<boolean> {
     const plan = host.plan.value, root = host.root.value, intent = ++focusGeneration;
     if (disposed || !plan || !index(plan).cellAt(address)) return false;
     const old = selection.value;
@@ -163,15 +181,19 @@ export function useCellSelection(host: SelectionHost) {
     selection.value = { anchor: canExtend ? old.anchor : { ...address }, focus: { ...address } };
     if (!host.root.value?.querySelector(selector(address))) host.gotoPage(address.pageIndex + 1);
     await nextTick();
-    if (!currentFocus(intent, plan, root)) return false;
-    host.ensureVisible?.(address);
-    if (!currentFocus(intent, plan, root)) return false;
+    if (!currentFocus(intent, plan, root, ownsFocus)) return false;
+    const revealed = host.ensureVisible?.(address);
+    if (!currentFocus(intent, plan, root, ownsFocus)) return false;
     refresh();
-    const cell = host.root.value?.querySelector<HTMLElement>(selector(address));
-    cell?.focus({ preventScroll: true }); cell?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const cell = exposedCell(host.root.value?.querySelector<HTMLElement>(selector(address)), revealed);
+    if (!cell) {
+      if (currentFocus(intent, plan, root, ownsFocus)) { selection.value = old; refresh(); }
+      return false;
+    }
+    focusRenderedCell(cell, address);
     if (!currentFocus(intent, plan, root)) return false;
-    if (cell) host.located?.({ ...address }, source);
-    return !!cell;
+    host.located?.({ ...address }, source);
+    return true;
   }
   function focusCell(address: ReportCellAddress, extend = false): Promise<boolean> { return locateCell(address, extend, "cell"); }
   function onClick(event: MouseEvent): void {
@@ -187,6 +209,10 @@ export function useCellSelection(host: SelectionHost) {
     refresh();
     // Pointer cells are already mounted and visible. A deferred focus can blur the editor
     // opened by the following dblclick, causing an unchanged save to immediately close it.
+    focusRenderedCell(cell, address);
+  }
+  function focusRenderedCell(cell: HTMLElement, address: ReportCellAddress): void {
+    host.gridSemantics?.flush(address);
     cell.focus({ preventScroll: true });
   }
   function addresses(address: ReportCellAddress): ReportCellAddress[] {
@@ -222,8 +248,44 @@ export function useCellSelection(host: SelectionHost) {
     const matches = key === "Tab" ? cells : cells.filter((cell) => cell.columnIndex === origin.columnIndex);
     return direction === 1 ? matches[0] : matches[matches.length - 1];
   }
+  function nextAddress(address: ReportCellAddress, key: string, backwards: boolean): ReportCellAddress | undefined {
+    return adjacent(address, key, backwards) ?? nextFragment(address, key, backwards);
+  }
+  function nextEditorRow(plan: RenderPlan, address: ReportCellAddress, key: EditorNavigationKey, backwards: boolean): ReportCellEdit | null {
+    const origin = selectionCoordinate(plan, address);
+    const row = plan.pages[address.pageIndex]?.components[address.componentIndex]?.grid?.cells[address.rowIndex];
+    let next = nextAddress(address, key, backwards);
+    for (let remaining = row?.length ?? 0; next && remaining >= 0; remaining--) {
+      if (selectionCoordinate(plan, next, address).row !== origin.row) return selectionEdit(plan, next);
+      next = nextAddress(next, key, backwards);
+    }
+    return null;
+  }
+  function resolveEditorTarget(plan: RenderPlan, edit: ReportCellEdit | null): ReportCellAddress | undefined {
+    if (!edit) return;
+    const selection = index(plan), address = selection.editAddress(edit);
+    if (address && selection.cellAt(address)?.table?.id === edit.table?.id) return address;
+  }
+  function prepareEditorNavigation(address: ReportCellAddress, key: EditorNavigationKey, backwards: boolean) {
+    const previous = host.plan.value;
+    if (!previous) return;
+    const origin = selectionEdit(previous, address);
+    const adjacentRow = origin?.source ? nextEditorRow(previous, address, key, backwards) : null;
+    return async (published: RenderPlan, ownsFocus: () => boolean): Promise<void> => {
+      const current = () => !disposed && host.plan.value === published && ownsFocus();
+      if (!current()) return;
+      const anchor = previous === published ? address : resolveEditorTarget(published, origin);
+      const neighbor = anchor ? nextAddress(anchor, key, backwards) : resolveEditorTarget(published, adjacentRow);
+      const target = neighbor ?? (key === "Enter" ? anchor : undefined);
+      if (target && await locateCell(target, false, "cell", current)) return;
+      if (!current()) return;
+      const viewport = host.viewport?.value;
+      if (!viewport || (key === "Tab" && focusAdjacentControl(viewport, backwards, true))) return;
+      viewport.focus({ preventScroll: true });
+    };
+  }
   function navigate(address: ReportCellAddress, key: string, backwards = false, extend = false, nativeTab = false): boolean {
-    const next = adjacent(address, key, backwards) ?? nextFragment(address, key, backwards);
+    const next = nextAddress(address, key, backwards);
     if (next) { void focusCell(next, extend); return true; }
     // Let native Tab leave the grid at its boundaries, including read-only previews.
     // Other movement keys retain the current focus instead of scrolling the host page.
@@ -233,6 +295,7 @@ export function useCellSelection(host: SelectionHost) {
   function onKeydown(event: KeyboardEvent): boolean {
     const current = selection.value;
     if (host.busy() || (event.target instanceof Element && event.target.closest("textarea,input,select,button,a[href],[contenteditable]"))) return false;
+    if (viewportOwnsKeyboard(event, host.viewport?.value)) return historyShortcut(event) || beginNavigation(event);
     if (!current) return beginNavigation(event);
     const key = event.key;
     if (historyShortcut(event)) return true;
@@ -263,7 +326,7 @@ export function useCellSelection(host: SelectionHost) {
   }
   function beginNavigation(event: KeyboardEvent): boolean {
     if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Enter"].includes(event.key)) return false;
-    const first = host.root.value?.querySelector<HTMLElement>("td[data-mr-row-index]");
+    const first = viewportEntryCell(host.root.value, host.viewport?.value, host.currentPage?.());
     const address = first && reportCellAddress(first);
     if (!address) return false;
     event.preventDefault(); void focusCell(address); return true;
@@ -327,5 +390,22 @@ export function useCellSelection(host: SelectionHost) {
     return address ? locateCell(address, false, "field") : false;
   }
   function reset(): void { focusGeneration++; selection.value = null; refresh(); }
-  return { selection, refresh, reset, focusCell, focusField, navigate, onClick, onKeydown, onCopy, onPaste, copySelection, pasteSelection };
+  return { selection, refresh, reset, focusCell, focusField, prepareEditorNavigation, onClick, onKeydown, onCopy, onPaste, copySelection, pasteSelection };
+}
+
+function viewportOwnsKeyboard(event: KeyboardEvent, viewport: HTMLElement | null | undefined): boolean {
+  return !!viewport && event.target === viewport && viewport.ownerDocument.activeElement === viewport;
+}
+
+function viewportEntryCell(root: HTMLElement | null, viewport: HTMLElement | null | undefined, page: number | undefined): HTMLElement | undefined {
+  if (!root) return;
+  const selector = "td[data-mr-row-index]";
+  if (!viewport) return root.querySelector<HTMLElement>(selector) ?? undefined;
+  const current = page && root.querySelector<HTMLElement>(`[data-page="${page}"]`);
+  const isVisible = (cell: HTMLElement) => previewTargetVisible(cell, viewport);
+  if (current) {
+    const candidate = Array.from(current.querySelectorAll<HTMLElement>(selector)).find(isVisible);
+    if (candidate) return candidate;
+  }
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).find(isVisible);
 }

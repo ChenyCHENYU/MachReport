@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTableTemplate } from "../builder/table-template";
-import { capturePlanGuard, captureSessionGuard } from "../editing/session-snapshot";
+import { capturePlanGuard, captureSessionGuard, createPlanGuardTracker } from "../editing/session-snapshot";
 import type { ReportEditSessionPart } from "../editing/session-data";
 import type { RenderPlan } from "../schema/render-plan";
 
@@ -55,6 +55,13 @@ describe("single-pass exact edit snapshot fences", () => {
     expect(stableGuard()).toBe(true);
   });
 
+  it("distinguishes an undefined-valued own field from an empty accessor", () => {
+    const input = fixture(), guard = captureSessionGuard(input.parts);
+    Object.defineProperty(input.row, "missing", { enumerable: true, get: undefined, set: undefined });
+    expect(guard()).toBe(false);
+    expect(() => captureSessionGuard(input.parts)).toThrow("conflict");
+  });
+
   it("keeps null prototypes, shared identities, invalid dates and raw scalar comparisons exact", () => {
     const metadata = Object.assign(Object.create(null) as Record<string, unknown>, { id: "0001", zero: -0, flag: false, missing: undefined, date: new Date(NaN) });
     const plan: RenderPlan = { schemaVersion: "guard", pages: [{ pageWidthMm: 80, pageHeightMm: 55, meta: { a: metadata, b: metadata }, components: [] }] };
@@ -64,5 +71,41 @@ describe("single-pass exact edit snapshot fences", () => {
     (metadata.date as Date).setTime(0); expect(guard()).toBe(false);
     (metadata.date as Date).setTime(NaN); expect(guard()).toBe(true);
     plan.pages[0]!.meta!.b = { ...metadata }; expect(guard()).toBe(false);
+  });
+
+  it("reuses the accepted branch stamps while keeping the new and retained identities fenced", () => {
+    const shared = { value: "unchanged" }, replaced = { value: "before" };
+    const initial: RenderPlan = { schemaVersion: "guard", pages: [{ pageWidthMm: 80, pageHeightMm: 55, meta: { shared, replaced }, components: [] }] };
+    const capture = createPlanGuardTracker(), original = capture(initial, false);
+    expect(original()).toBe(true);
+    const next = { ...initial, pages: [{ ...initial.pages[0]!, meta: { shared, replaced: { value: "after" } } }] };
+    const descriptor = Object.getOwnPropertyDescriptor;
+    let sharedReads = 0;
+    const spy = vi.spyOn(Object, "getOwnPropertyDescriptor").mockImplementation((object, key) => {
+      if (object === shared) sharedReads++;
+      return descriptor(object, key);
+    });
+    const guard = capture(next, true);
+    expect(sharedReads).toBe(0);
+    spy.mockRestore();
+    replaced.value = "old detached branch";
+    expect(original()).toBe(false);
+    expect(guard()).toBe(true);
+    shared.value = "mutated through the old snapshot";
+    expect(guard()).toBe(false);
+  });
+
+  it("counts terminal scalars at their exact depth and still rejects a forbidden shared value", () => {
+    function nested(leaf: object): RenderPlan {
+      let meta: Record<string, unknown> = leaf as Record<string, unknown>;
+      for (let depth = 3; depth < 128; depth++) meta = { child: meta };
+      return { schemaVersion: "guard", pages: [{ pageWidthMm: 80, pageHeightMm: 55, meta, components: [] }] };
+    }
+    const capture = createPlanGuardTracker();
+    expect(capture(nested({}), false)()).toBe(true);
+    expect(() => capture(nested({ value: null }), false)).toThrow("limit");
+    const unsafe: RenderPlan = { schemaVersion: "guard", pages: [{ pageWidthMm: 80, pageHeightMm: 55,
+      meta: { value: Symbol("unsupported scalar") }, components: [] }] };
+    expect(() => capture(unsafe, false)).toThrow("conflict");
   });
 });

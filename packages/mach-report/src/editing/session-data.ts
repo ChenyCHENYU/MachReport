@@ -6,6 +6,7 @@ import { forkComputedDataset } from "../processing/computation-workspace";
 export interface ReportEditSessionPart { template: ReportTemplate; datasets: DatasetRows; sourceScope?: string }
 export interface SessionRow { partIndex: number; dataset: string; rowIndex: number; row: Record<string, unknown>; binding: Pick<ListComponent, "rowKey" | "revisionField" | "sourceTokenField"> }
 type RowBinding = Pick<ListComponent, "dataset" | "rowKey" | "revisionField" | "sourceTokenField"> & { relation?: { detail: ListDetail; parentRows: Record<string, unknown>[] } };
+const sourceFieldRoles = ["rowKey", "revisionField", "sourceTokenField"] as const;
 
 function bindings(part: ReportEditSessionPart): RowBinding[] {
   const result: RowBinding[] = [];
@@ -18,11 +19,32 @@ function bindings(part: ReportEditSessionPart): RowBinding[] {
 }
 export function sourceDatasetKey(source: Pick<ReportCellSource, "sourceScope" | "datasetId">): string { return JSON.stringify([source.sourceScope, source.datasetId]); }
 export function sourceRowKey(source: Pick<ReportCellSource, "sourceScope" | "datasetId" | "rowKey">): string { return JSON.stringify([source.sourceScope, source.datasetId, source.rowKey]); }
+
+function recordFieldConflicts(part: ReportEditSessionPart, registered: readonly RowBinding[], conflicts: Map<string, string>): void {
+  const fields = new Map<string, Map<string, typeof sourceFieldRoles[number]>>();
+  for (const binding of registered) {
+    if (!part.datasets[binding.dataset]?.length) continue;
+    let dataset = fields.get(binding.dataset);
+    if (!dataset) { dataset = new Map(); fields.set(binding.dataset, dataset); }
+    for (const role of sourceFieldRoles) {
+      const field = binding[role];
+      if (!field) continue;
+      const previous = dataset.get(field);
+      if (!previous) { dataset.set(field, role); continue; }
+      if (previous === role) continue;
+      const key = sourceDatasetKey({ sourceScope: part.sourceScope, datasetId: binding.dataset });
+      if (!conflicts.has(key)) conflicts.set(key, `数据集 ${JSON.stringify(binding.dataset)} 的 ${previous} 和 ${role} 均绑定到 ${JSON.stringify(field)}，请为它们配置不同字段后再保存。`);
+    }
+  }
+}
+
 /** 一次事务只建立一次索引，批量编辑不退化为 edits × dataset rows。 */
 export function createSessionRowResolver(parts: readonly ReportEditSessionPart[]): (source: Readonly<ReportCellSource>) => SessionRow[] {
-  const index = new Map<string, SessionRow[]>(), seen = new Set<string>();
+  const index = new Map<string, SessionRow[]>(), seen = new Set<string>(), conflicts = new Map<string, string>();
   parts.forEach((part, partIndex) => {
-    for (const binding of bindings(part)) {
+    const registered = bindings(part);
+    recordFieldConflicts(part, registered, conflicts);
+    for (const binding of registered) {
       if (!binding.rowKey) continue;
       const relation = binding.relation;
       const parents = relation ? new Set(relation.parentRows.map((row) => JSON.stringify(row[relation.detail.parentKey]))) : undefined;
@@ -42,6 +64,8 @@ export function createSessionRowResolver(parts: readonly ReportEditSessionPart[]
   return (source) => {
     const rows = index.get(sourceRowKey(source));
     if (!rows?.length) throw new ReportCellEditError("missing");
+    const conflict = conflicts.get(sourceDatasetKey(source));
+    if (conflict) throw new Error(conflict);
     if (new Set(rows.map((row) => `${row.partIndex}:${row.dataset}`)).size !== rows.length) throw new ReportCellEditError("conflict");
     return rows;
   };
@@ -78,7 +102,7 @@ export function sessionConcurrencyChanges(parts: readonly ReportEditSessionPart[
       (part.datasets[binding.dataset] ?? []).forEach((row, rowIndex) => {
         const target: SessionRow = { partIndex, dataset: binding.dataset, rowIndex, row, binding };
         for (const [field, value] of [[binding.revisionField, result.revision], [binding.sourceTokenField, result.sourceToken]] as const) {
-          if (!field || value === undefined) continue;
+          if (!field || value === undefined || Object.is(row[field], value)) continue;
           const key = `${partIndex}:${binding.dataset}:${rowIndex}:${field}`;
           if (!seen.has(key)) { seen.add(key); changes.push({ row: target, field, value }); }
         }

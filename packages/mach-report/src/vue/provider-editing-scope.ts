@@ -1,10 +1,30 @@
 import type { ReportEditingOptions } from "./editing";
+import type { ReportEditResult } from "../editing";
 
 type Persistence = Pick<ReportEditingOptions, "save" | "saveBatch">;
 interface ProviderEditingFactory extends Persistence { create(): ReportEditingOptions }
 type SaveCallback = NonNullable<Persistence["save"]> | NonNullable<Persistence["saveBatch"]>;
 const factories = new WeakMap<SaveCallback, ProviderEditingFactory>();
 const FACTORY = Symbol.for("mach-report/provider-editing-factory/v1");
+const SAVE_BASELINE = Symbol.for("mach-report/provider-save-baseline/v1");
+
+export interface ProviderSaveBaseline {
+  readonly reportId: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly revision?: string;
+  readonly sourceToken?: string;
+}
+
+/** Carry the exact request precondition privately, including across federated SDK copies. */
+export function attachProviderSaveBaseline(result: ReportEditResult, baseline: ProviderSaveBaseline): ReportEditResult {
+  return Object.defineProperty(result, SAVE_BASELINE, { value: baseline });
+}
+
+export function readProviderSaveBaseline(result: void | ReportEditResult): ProviderSaveBaseline | undefined {
+  if (!result) return;
+  try { return Object.getOwnPropertyDescriptor(result, SAVE_BASELINE)?.value; }
+  catch { return; }
+}
 
 function factoryFor(callback: SaveCallback | undefined): ProviderEditingFactory | undefined {
   if (!callback) return;

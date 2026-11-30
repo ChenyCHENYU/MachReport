@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import type { MachReportHandle } from "../packages/mach-report/src/vue/controller";
 
-type FixtureWindow = Window & { __frozenWindow?: { report: MachReportHandle; original: string } };
+type FixtureWindow = Window & { __frozenWindow?: { report: MachReportHandle; original: string; retained?: Element[] } };
 
 test("82列×2000行推荐数据源在4倍CPU下冻结、搜索、编辑保持真实单元格与有界挂载", async ({ page, browserName }, testInfo) => {
   test.skip(browserName !== "chromium", "CPU throttling and long-task metrics require Chromium CDP");
@@ -27,7 +27,9 @@ test("82列×2000行推荐数据源在4倍CPU下冻结、搜索、编辑保持�
     const report = useMachReport(), target = document.createElement("div");
     target.id = "frozen-window-fixture"; target.style.cssText = "position:fixed;inset:0;z-index:9999"; document.body.append(target);
     (window as FixtureWindow).__frozenWindow = { report, original: "" };
-    createApp({ render: () => h(ReportPreview, { ref: report.ref, reportId: "frozen", fetcher, height: "100vh", editable: true,
+    let revision = 0;
+    createApp({ render: () => h(ReportPreview, { ref: report.ref, reportId: "frozen", fetcher, height: "100vh",
+      editable: { save: () => ({ revision: ++revision, sourceToken: "advance-" + revision }) },
       interaction: { frozenColumns: 2, freezeHeaders: true }, showExport: false, showPrint: false, showPdfWindow: false }) }).mount(target);
   }, coreUrl);
   const root = page.locator("#frozen-window-fixture"), viewport = root.locator(".mrp-body");
@@ -79,8 +81,35 @@ test("82列×2000行推荐数据源在4倍CPU下冻结、搜索、编辑保持�
   const lastField = root.getByRole("gridcell", { name: "1999:1", exact: true }); await expect(lastField).toBeVisible();
   await lastField.dblclick(); const editor = root.getByRole("textbox", { name: "编辑单元格", exact: true }); await expect(editor).toBeVisible();
   await editor.fill("EDITED-2000"); await viewport.evaluate(element => { element.scrollLeft -= 400; });
+  await editor.evaluate(element => {
+    const target = element.closest("td")!, holder = target.closest(".mrp-page-holder")!;
+    const nodes = [holder.firstElementChild, holder.querySelector(".mrp-header-sticky"), target,
+      target.parentElement?.querySelector('td[data-mr-column-index="0"]')];
+    if (!nodes.every(node => node instanceof Element)) throw new Error("Missing mounted cell and pane anchors");
+    (window as FixtureWindow).__frozenWindow!.retained = nodes as Element[];
+  });
   await expect(editor).toHaveValue("EDITED-2000"); const editStarted = Date.now(); await editor.press("Enter");
   await expect(root.getByRole("gridcell", { name: "EDITED-2000", exact: true })).toBeVisible();
+  const preserved = await root.getByRole("gridcell", { name: "EDITED-2000", exact: true }).evaluate(element => {
+    const [page, header, target, neighbor] = (window as FixtureWindow).__frozenWindow!.retained!;
+    const holder = element.closest(".mrp-page-holder")!;
+    const root = holder.closest(".mrp-scale-inner")!;
+    const owners = new Set(Array.from(root.querySelectorAll('[role="grid"][aria-owns]'))
+      .flatMap(grid => (grid.getAttribute("aria-owns") ?? "").split(" ")));
+    const mountedGroups = Array.from(root.querySelectorAll('.mrp-page-holder [role="rowgroup"]:not([aria-hidden="true"])'))
+      .filter(group => group.querySelector('[role="row"]'));
+    return {
+      page: holder.firstElementChild === page,
+      header: holder.querySelector(".mrp-header-sticky") === header,
+      target: element === target,
+      neighbor: element.parentElement?.querySelector('td[data-mr-column-index="0"]') === neighbor,
+      groups: mountedGroups.length,
+      adjacent: mountedGroups.some(group => group.closest(".mrp-page-holder") !== holder),
+      orphan: mountedGroups.filter(group => !owners.has(group.id)).length
+    };
+  });
+  expect(preserved).toMatchObject({ page: true, header: true, target: true, neighbor: true, adjacent: true, orphan: 0 });
+  expect(preserved.groups).toBeGreaterThan(1);
   const editMs = Date.now() - editStarted, undoStarted = Date.now();
   expect(await page.evaluate(() => (window as FixtureWindow).__frozenWindow!.report.undo())).toBe(true);
   await expect(root.getByRole("gridcell", { name: "1999:1", exact: true })).toBeVisible();

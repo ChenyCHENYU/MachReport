@@ -56,6 +56,23 @@ describe("provider persistence bound to accepted queries", () => {
     await api.reload(); await focusBody(api); expect(await api.pasteSelection!("5")).toBe(true);
     expect(save.mock.calls[3]![0]).toMatchObject({ expectedRevision: "query-3", sourceToken: "query-token-3", params: { date: "2026-11-08" } });
   });
+  it("uses defaults resolved by a dynamic template in controller state and business saves", async () => {
+    const query = vi.fn<ReportProvider["query"]>(() => ({ datasets: { detail: [{ id: "ROW", qty: 1 }] }, revision: "plant-v1", sourceToken: "plant-token" }));
+    const save = vi.fn<NonNullable<ReportProvider["save"]>>(() => ({ revision: "plant-v2" }));
+    const provider: ReportProvider = { query, save };
+    const template = createTableTemplate({ listOptions: { rowKey: "id" }, columns: [{ header: "Quantity", field: "qty", valueType: "number", editable: true }] });
+    template.params = [{ field: "plant", defaultValue: "PLANT-A" }];
+    const fetcher = createReportSource({ daily: { template: async () => template, provider } });
+    const wrapper = mount(ReportPreview, { attachTo: document.body, props: { reportId: "daily", fetcher, editable: createProviderEditing(provider), autoLoad: false } });
+    wrappers.push(wrapper);
+    const api = wrapper.vm as unknown as MachReportController;
+    await api.reload();
+    expect(query.mock.calls[0]?.[0].params).toEqual({ plant: "PLANT-A" });
+    expect(api.state?.params).toEqual({ plant: "PLANT-A" });
+    await focusBody(api);
+    expect(await api.pasteSelection!("2")).toBe(true);
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ params: { plant: "PLANT-A" }, sourceToken: "plant-token" }));
+  });
   it("preserves explicit legacy getters and row-source metadata precedence", async () => {
     const save = vi.fn().mockResolvedValue({ revision: "saved" });
     const provider = { query: () => ({ datasets: {} }), save };
@@ -73,6 +90,17 @@ describe("provider persistence bound to accepted queries", () => {
     await expect(editing.save!(edit, operation({ ...context(), reportIds: ["daily", "other"] }))).rejects.toThrow("单个报表上下文");
     await expect(editing.saveBatch!({ requestId: "mixed", edits: [edit, { ...edit, source: { ...edit.source!, sourceScope: "other" } }] }, operation(context()))).rejects.toMatchObject({ code: "atomic" });
     expect(save).not.toHaveBeenCalled();
+  });
+  it("blocks edits from an unrelated report before applying the chosen occurrence parameters", async () => {
+    const save = vi.fn<NonNullable<ReportProvider["save"]>>(() => ({ revision: "saved" }));
+    const editing = createProviderEditing({ query: () => ({ datasets: {} }), save }, { reportId: "daily" });
+    const query = { ...context(), reportIds: ["daily", "other"], reportParams: [{ plant: "A" }, { plant: "B" }] };
+    const wrong = { ...edit, source: { ...edit.source!, sourceScope: '[1,"other"]' } };
+    await expect(editing.save!(wrong, operation(query))).rejects.toMatchObject({ code: "atomic" });
+    expect(save).not.toHaveBeenCalled();
+    const right = { ...edit, source: { ...edit.source!, sourceScope: '[0,"daily"]' } };
+    await editing.save!(right, operation(query));
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ reportId: "daily", params: { plant: "A" } }));
   });
   it("returns typed conflict values without advancing remembered save metadata", async () => {
     const save = vi.fn().mockResolvedValueOnce({ revision: "remote-v2", conflicts: [{ editIndex: 0, code: "stale", message: "changed", currentValue: 0, revision: 2 }] }).mockResolvedValue({ revision: "saved" });

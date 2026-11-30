@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { packReleaseArtifact } from "./release-artifact.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageDir = resolve(root, "packages/mach-report");
@@ -16,7 +17,8 @@ function run(command, args, cwd = scratch) {
 }
 
 try {
-  const providedArchive = process.argv[2];
+  const destination = process.env.MR_VERIFY_ARTIFACT_DIR;
+  const providedArchive = process.argv[2] ?? (destination ? packReleaseArtifact(destination) : undefined);
   if (!providedArchive) run("pnpm", ["--filter", "@agile-team/mach-report", "pack", "--pack-destination", scratch], root);
   const archive = providedArchive ? resolve(providedArchive) : readdirSync(scratch).find((name) => name.endsWith(".tgz"));
   if (!archive) throw new Error("Missing packed npm archive");
@@ -111,7 +113,7 @@ const xlsxResult = await xlsx.renderPlanToXlsx(plan);
 if (new TextDecoder().decode(pdfResult.bytes.slice(0, 5)) !== "%PDF-") throw new Error("Invalid PDF");
 if (new Uint8Array(xlsxResult.buffer)[0] !== 0x50) throw new Error("Invalid XLSX");
 if (typeof sql.compileDynamicSql !== "function") throw new Error("Missing SQL API");
-if (typeof vue.useMachReport !== "function" || typeof vue.createTableTemplate !== "function" || typeof vue.defineLabelReport !== "function" || typeof vue.createProviderEditing !== "function" || typeof asyncVue.preloadMachReport !== "function") throw new Error("Missing Vue runtime API");
+if (typeof vue.useMachReport !== "function" || typeof vue.createTableTemplate !== "function" || typeof vue.defineLabelReport !== "function" || typeof vue.createProviderEditing !== "function" || typeof asyncVue.preloadMachReport !== "function" || typeof asyncVue.defineMachReportConfig !== "function" || typeof asyncVue.defineMachReportPreset !== "function") throw new Error("Missing Vue runtime API");
 const contract = { rowKey: "id", fields: [{ field: "id", type: "text", semanticRole: "identifier" }, { field: "qty", type: "number", required: true }] };
 if (!core.validateDatasetRows([{ id: "0001", qty: 0 }], contract).ok || core.columnsFromContract(contract)[0].semanticRole !== "identifier") throw new Error("Invalid data contract runtime");
 const runtime = server.createReportRuntime({ reports: { sample: { template: tableTemplate, datasets: { detail: [{ name: "0001", qty: 0 }] } } } });
@@ -197,7 +199,8 @@ import { renderPlanToXlsx } from "@agile-team/mach-report/xlsx";
 import { renderPlanToPdf } from "@agile-team/mach-report/pdf";
 import { compileDynamicSql } from "@agile-team/mach-report/sql";
 import { machReportPlugin, ReportPreview, ReportDocumentPreview, type ReportDocumentSource, createTemplate as createVueTemplate, createTableTemplate, createLabelTemplate, createReportSource, defineLabelReport, defineReport, defineReportTemplate, parseReportTemplate, serializeReportTemplate, createTemplateRegistry, defineMachReportConfig, useMachReport, type PdfFontCheckResult, type MachReportToolbarOptions, type ReportEmptyState, type ReportPreviewPreferences } from "@agile-team/mach-report/vue";
-import { preloadMachReport } from "@agile-team/mach-report/vue/async";
+import AsyncMachReportPlugin, { defineMachReportConfig as configureAsyncReport, defineMachReportPreset, preloadMachReport } from "@agile-team/mach-report/vue/async";
+import { createApp } from "vue";
 import { createMemoryReportDocumentStore, createReportDocumentSource, createReportRuntime, createReportTaskQueue, reviewReportPublication, createReportJobService, createMemoryReportJobStore, createMemoryReportInstanceStore, createReportGenerationService, runLabelStream, type PreparedReport, type ReportRuntimePreparedExportInput, type ReportInstanceSnapshot, type LabelStreamContext } from "@agile-team/mach-report/server";
 import { createNodeReportExecutor, reportArtifactSha256 } from "@agile-team/mach-report/server/node";
 import { createBrowserReportExecutor } from "@agile-team/mach-report/worker";
@@ -232,6 +235,10 @@ async function consume() {
     mapData: (data) => ({ detail: data.items })
   });
   const source = createReportSource({ sample: definition });
+  createApp({}).use(AsyncMachReportPlugin, {
+    reports: { sample: definition },
+    config: configureAsyncReport({ presets: { compact: defineMachReportPreset({ showSettings: true, toolbar: { editing: false } }) } }),
+  });
   await source({ reportIds: ["sample"], params: {} });
   const toolbar: MachReportToolbarOptions = { editing: false, excelImport: false, exportFormats: ["xlsx", "pdf"] };
   const emptyState: ReportEmptyState = { title: "No rows", description: "Change the query" };

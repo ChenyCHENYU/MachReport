@@ -70,6 +70,25 @@ describe("大计划预览的有界交互", () => {
     expect(wrapper.findAll("[data-thumb]")).toHaveLength(0);
   });
 
+  it("keeps the thumbnail drawer open and redraws a replaced page with the same index", async () => {
+    const fillText = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ scale() {}, fillRect() {}, fillText } as unknown as CanvasRenderingContext2D);
+    let text = "Batch A";
+    const wrapper = mount(ReportPreview, { props: { reportId: "reload-thumbs", fetcher: async () => planOf(1, () => text), refresh: { retainPrevious: true } } });
+    wrappers.push(wrapper);
+    await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toBe("Batch A"));
+    await wrapper.findAll("button").find(button => button.text().includes("缩略图"))!.trigger("click");
+    await vi.waitFor(() => expect(fillText).toHaveBeenCalledWith("Batch A", expect.any(Number), expect.any(Number)));
+    const slot = wrapper.find('[data-thumb="1"]').element;
+    const old = slot.firstElementChild;
+    text = "Batch B";
+    await (wrapper.vm as unknown as { reload(): Promise<void> }).reload();
+    await vi.waitFor(() => expect(fillText).toHaveBeenCalledWith("Batch B", expect.any(Number), expect.any(Number)));
+    expect(wrapper.find('[data-thumb="1"]').element).toBe(slot);
+    expect(slot.childElementCount).toBe(1);
+    expect(slot.firstElementChild).not.toBe(old);
+  });
+
   it("分片扫描可取消，旧输入/换计划/卸载不会发布过期结果或跳页", async () => {
     vi.useFakeTimers();
     const scope = effectScope();

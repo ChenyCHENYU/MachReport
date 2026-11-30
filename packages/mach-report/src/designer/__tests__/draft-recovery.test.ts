@@ -86,6 +86,25 @@ describe("declaration-only draft recovery", () => {
     next.editor.conflict.confirmRebase.value = true; next.editor.conflict.rebase(); expect(next.editor.draft.value).toMatchObject({ name: "local", revision: "2" });
     await next.editor.save(); expect(save).toHaveBeenCalledWith(expect.objectContaining({ name: "local", revision: "2" }), expect.objectContaining({ expectedRevision: "2" }));
   });
+  it("keeps an existing draft when leaving before asynchronous recovery has finished", async () => {
+    const { storage, values } = memory();
+    const first = harness({ modelValue: fixtures(), draftStorage: storage });
+    await tick(); first.editor.setName("待恢复内容"); await tick(); first.wrapper.unmount();
+    const key = templateDraftKey(storage.scope, "daily"), original = values.get(key);
+    expect(original).toContain("待恢复内容");
+    let finishRead!: (value: string | null) => void;
+    const read = vi.fn(() => new Promise<string | null>(resolve => { finishRead = resolve; }));
+    const remove = vi.fn(storage.adapter.remove);
+    const next = harness({ modelValue: fixtures(), draftStorage: { ...storage, adapter: { ...storage.adapter, read, remove } } });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    expect(next.editor.recovery.checking.value).toBe(true);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    next.wrapper.unmount();
+    finishRead(original ?? null);
+    await tick();
+    expect(remove).not.toHaveBeenCalled();
+    expect(values.get(key)).toBe(original);
+  });
   it("fences late reads across account scopes and reports storage/budget errors", async () => {
     let resolve!: (value: string | null) => void; const storage = { scope: "one", adapter: { read: () => new Promise<string | null>(done => { resolve = done; }), write: () => {}, remove: () => {} }, debounceMs: 0 };
     const app = harness({ modelValue: fixtures(), draftStorage: storage }); await flushPromises(); const old = resolve; const other = memory("two"); await app.wrapper.setProps({ draftStorage: other.storage }); old("not JSON"); await tick();

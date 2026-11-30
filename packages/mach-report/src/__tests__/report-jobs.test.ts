@@ -110,6 +110,61 @@ describe("durable report jobs", () => {
     await service.close();
   });
 
+  it("finalizes cancellation when it wins the CAS against the finished handler", async () => {
+    const memory = createMemoryReportJobStore(), now = 1000;
+    let enterWrite!: () => void, resumeWrite!: () => void;
+    const paused = new Promise<void>((resolve) => { enterWrite = resolve; });
+    const gate = new Promise<void>((resolve) => { resumeWrite = resolve; });
+    const store: typeof memory = {
+      ...memory,
+      async compareAndSwap(...args) {
+        if (args[3].status === "completed") { enterWrite(); await gate; }
+        return memory.compareAndSwap(...args);
+      },
+    };
+    const service = createReportJobService({ store, now: () => now, handlers: { xlsx: () => ({ artifact: "finished" }) } });
+    await service.submit(request);
+    const running = service.runNext("node-a");
+    await paused;
+    try {
+      const cancellation = await service.cancel(request.scope, request.id);
+      expect(cancellation).toMatchObject({ status: "running", cancelRequested: true });
+      expect(await service.cancel(request.scope, request.id)).toEqual(cancellation);
+    } finally { resumeWrite(); }
+    const result = await running;
+    expect(result).toMatchObject({ status: "cancelled", attempt: 1, updatedAt: now });
+    expect(result?.lease).toBeUndefined();
+    expect(result?.result).toBeUndefined();
+    expect(await service.get(request.scope, request.id)).toEqual(result);
+    await service.close();
+  });
+
+  it("returns the terminal state when completion wins against a pending cancellation write", async () => {
+    const memory = createMemoryReportJobStore();
+    let enterCancel!: () => void, resumeCancel!: () => void, finishHandler!: (value: string) => void;
+    const paused = new Promise<void>((resolve) => { enterCancel = resolve; });
+    const gate = new Promise<void>((resolve) => { resumeCancel = resolve; });
+    const handler = new Promise<string>((resolve) => { finishHandler = resolve; });
+    const store: typeof memory = {
+      ...memory,
+      async compareAndSwap(...args) {
+        if (args[3].status === "running" && args[3].cancelRequested) { enterCancel(); await gate; }
+        return memory.compareAndSwap(...args);
+      },
+    };
+    const service = createReportJobService({ store, handlers: { xlsx: () => handler } });
+    await service.submit(request);
+    const running = service.runNext("node-a");
+    await vi.waitFor(async () => expect((await service.get(request.scope, request.id))?.status).toBe("running"));
+    const cancellation = service.cancel(request.scope, request.id);
+    await paused;
+    finishHandler("finished");
+    try { expect(await running).toMatchObject({ status: "completed", result: "finished" }); }
+    finally { resumeCancel(); }
+    expect(await cancellation).toEqual(await running);
+    await service.close();
+  });
+
   it("recovers expired leases and fences a prior attempt even with the same worker name", async () => {
     let now = 1000,
       finish!: (value: string) => void;

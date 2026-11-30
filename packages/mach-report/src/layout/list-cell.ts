@@ -28,6 +28,9 @@ export function listCellText(value: unknown): string {
   if (value instanceof Date) return value.toISOString().slice(0, 10);
   try { return JSON.stringify(value); } catch { return String(value); }
 }
+export function isListReceiptField(list: ListComponent, field: string): boolean {
+  return field === list.revisionField || field === list.sourceTokenField;
+}
 export function resolveListHeaderStyle(list: ListComponent, column: ListColumn): ComponentStyle {
   let style = mergeComponentStyles({ fontSize: list.fontSizePt ?? DEFAULT_FONT_PT, bold: list.headerBold ?? true, align: "center", verticalAlign: "middle", backgroundColor: list.headerBackgroundColor }, column.style);
   if (list.headerAlign !== undefined) style.align = list.headerAlign;
@@ -56,7 +59,7 @@ export function resolveListSampleCell(list: ListComponent, column: ListColumn, r
   const cell: GridCell = { text: column.format ? formatValue(value, column.format) : listCellText(value), style };
   sampleValueMetadata(cell, column, value);
   if (list.computed?.some((item) => item.field === column.field)) { cell.derived = true; cell.editable = false; }
-  if (hidden) cell.editable = false;
+  if (hidden || isListReceiptField(list, column.field)) cell.editable = false;
   return cell;
 }
 export function resolveTreeListSampleCell(list: ListComponent, column: ListColumn, entry: TreeRow): GridCell {

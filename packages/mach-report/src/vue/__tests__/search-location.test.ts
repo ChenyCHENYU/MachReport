@@ -58,11 +58,15 @@ describe("current search address and completed location", () => {
     }))!;
     const header = holder.querySelector<HTMLElement>('[data-mr-component-index="0"]')!;
     const target = holder.querySelector<HTMLElement>('[data-mr-component-index="1"] mark')!;
+    const sticky = document.createElement("div"); sticky.className = "mrp-header-sticky";
+    header.before(sticky); sticky.append(header);
     vi.spyOn(header, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 40));
     vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 10, 70, 18));
     root.scrollTop = 200;
     expect(renderer.revealHighlight(0, target)).toBe(true); expect(root.scrollTop).toBe(162);
     freezeHeaders = false; root.scrollTop = 200;
+    expect(renderer.revealHighlight(0, target)).toBe(true); expect(root.scrollTop).toBe(200);
+    freezeHeaders = true; sticky.replaceWith(header);
     expect(renderer.revealHighlight(0, target)).toBe(true); expect(root.scrollTop).toBe(200);
     expect(renderer.revealHighlight(0, document.createElement("mark"))).toBe(false);
   });

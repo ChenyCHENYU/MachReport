@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-2.28.1-2563eb" alt="Source version 2.28.1" />
+  <img src="https://img.shields.io/badge/source-2.29.0-2563eb" alt="Source version 2.29.0" />
   <a href="https://www.npmjs.com/package/@agile-team/mach-report"><img src="https://img.shields.io/npm/v/@agile-team/mach-report?label=npm&color=3178c6" alt="npm version" /></a>
   <a href="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml"><img src="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-authorization%20required-dc2626" alt="Authorization required" /></a>
@@ -94,15 +94,15 @@ MachReport 把模板、数据和输出分开：用 TypeScript DSL 或 JSON 定�
 
 同次预览发布复用来源与几何索引。普通列表的纯字符串编辑在证明所有镜像换行数不变时复用布局；复杂编辑重算变化的报表分部，完全未变化的独立分部在数据身份、计划守卫与总预算验证通过后复用。计算与矩阵纯准备在同次自有请求内共享，不跨查询缓存业务数据。
 
-首次取数的自有快照物化、字段校验与声明式计算按工作量分片，支持取消；安全捕获和部分聚合仍有同步边界。普通接入无需添加配置。超大文档可选 `ReportDocumentPreview :source="source"`，只读取有界页窗口，导出仍走后端的完整不可变版本。
+首次取数的自有快照物化、字段校验与声明式计算按工作量分片，支持取消；安全捕获和部分聚合仍有同步边界。普通接入无需添加配置。超大文档可选 `ReportDocumentPreview :source="source"`，只读取有界页窗口，读页失败时可保留当前内容并原位重试。完整导出使用后端固定的文档版本。参见 [大报表按页预览](./docs/DOCUMENT_PREVIEW.md)。
 
 多个预览可共用 `createProviderEditing` 配置，包内为每个实例隔离保存回执。底层编辑候选在读取时提供独立预览，校验和提交拒绝被修改的候选；自定义执行器与本地导出回调使用一致的结果校验。慢偏好存储合并连续修改，搜索定位复用有界命中索引，使用侧无需增加配置。
 
-稳定业务键的数据源自动维护编辑重算会话，独立报表默认隔离；镜像来源显式声明共享。保存前准备重算，成功后更新派生结果与修订，导出等待在途编辑。工作簿公式继续只显示缓存结果。严格输出拒绝已知缺字或损坏图片，宽松策略返回明确诊断。
+稳定业务键的数据源自动维护编辑重算会话，独立报表默认隔离，镜像来源可显式共享。保存回执更新可见修订列和依赖它的计算与页码。回执已确认但重算失败时，可刷新预览恢复，已知旧快照保持只读。导出等待在途事务，工作簿公式显示缓存结果。严格输出拒绝已知缺字或损坏图片，宽松策略返回明确诊断。
 
 设计工具按需加载，字段映射、组件绑定与标签主键共用可搜索的有界候选，支持键盘、输入法和已有字段。多选列一次应用列宽、对齐、数字格式与文字样式，一次撤销；混合属性保持不动。Excel 提示可按 Sheet / 单元格定位，折叠摘要保留准确数量。绑定图表仍使用标明范围的真实样本。
 
-连续 Excel 按工作量让出执行并响应取消。可选自动执行同时估算主表与附加表，隔离编码并覆盖最终压缩期硬取消；已准备结果原样交付，无需再次取数。输出诊断保留有界定位样本与准确总数，显式完整诊断接口继续可用。
+连续 Excel 和密集单页图片绘制按工作量让出执行并响应取消。可选自动执行同时估算主表与附加表，隔离编码并覆盖最终压缩期硬取消；已准备结果原样交付，无需再次取数。输出诊断保留有界定位样本与准确总数，显式完整诊断接口继续可用。
 
 ### 项目接入体验
 
@@ -219,6 +219,8 @@ app.use(machReportPlugin, {
 ```vue
 <MachReportPreview report-id="outbound" :params="{ orderId }" height="70vh" />
 ```
+
+全局注册时可从 `/vue/async` 同时导入默认插件与 `defineMachReportConfig`，让配置初始化保持轻量，预览按需加载。
 
 `template` 使用上例或项目自己的模板；`orderApi` 是项目现有业务请求客户端。接口已经返回数据集时，直接写 `load: ({ params, signal }) => reportApi(params, { signal })`，无需 `defineReport` 或字段映射。静态数据使用 `{ template, datasets }`。
 
@@ -706,9 +708,10 @@ pnpm test:e2e
 | `pnpm check:compat` | 实际包的严格 ESM/CJS 类型、运行、SSR 与输出；Node 22+ 默认追加客户端挂载 |
 | `pnpm check:capacity` | 隔离子进程测量并发布局输出、真实 ZIP 取消、字节预算及慢下游完整性 |
 | `pnpm check:server-example` | Java→Node 真实 HTTP、精度、错误、取消、下载与混合并发 |
+| `pnpm check:release-gates` | 远端分支、版本及归档摘要门禁回归 |
 | `pnpm --filter @agile-team/example-minimal dev` | 启动本地报表示例 |
 
-CI 使用同一套校验命令，并在构建后检查实际发布产物。协作边界、Changesets 与发布流程见 [AGENTS.md](./AGENTS.md)。
+CI 在隔离消费测试中生成带提交 SHA 和摘要的 npm 归档，兼容矩阵直接验证该归档。托管流水线不可用时，发布脚本可对干净提交执行完整本地验收。两条路径都核对远端分支与归档摘要，并发布通过验收的同一份归档。协作边界、Changesets 与发布流程见 [AGENTS.md](./AGENTS.md)。
 
 最小示例已包含覆盖示例字符的中文 PDF 字体子集，来源和 OFL 授权见[字体说明](./examples/minimal/public/fonts/README.md)。生产报表请配置覆盖实际数据的完整字体。
 
@@ -746,7 +749,7 @@ CI 使用同一套校验命令，并在构建后检查实际发布产物。协�
 
 ## 版本与授权
 
-当前源码版本为 `2.28.1`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
+当前源码版本为 `2.29.0`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
 
 Copyright © 2026 ChenyCHENYU (Agile Team). All rights reserved.
 

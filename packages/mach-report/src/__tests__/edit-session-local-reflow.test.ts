@@ -7,7 +7,9 @@ import { getReportCellContext, type ReportCellContext } from "../editing/context
 import { createReportEditSession, getReportEditSession, registerReportEditSession } from "../editing/session";
 import { paginateTemplate, type ListComponent, type PaginateOptions, type ReportTemplate } from "../layout/paginate";
 import { createLocalSessionReflow } from "../editing/session-reflow";
+import { indexSessionContexts } from "../editing/session-context";
 import type { ReportEditSessionPart } from "../editing/session-data";
+import * as gridGeometry from "../render/grid-geometry";
 import * as validation from "../schema/validate";
 import type { PlanComponent, RenderPlan } from "../schema/render-plan";
 
@@ -74,6 +76,32 @@ describe("proved local source reflow", () => {
     const change = createReportCellEditBatch(plan, [{ address: cell(plan, "1").address, value: "changed" }], "typed-key");
     const next = (await session.prepare(plan, change)).commit();
     expect(cell(next, 1).value).toBe("numeric"); expect(cell(next, "1").value).toBe("changed");
+  });
+
+  it("only resolves history geometry for the requested business row", () => {
+    const input = fixture(), datasets = { detail: Array.from({ length: 180 }, (_, index) => ({ id: String(index), note: "before" })) };
+    const plan = paginateTemplate(input.template, datasets).plan;
+    const address = cell(plan, "179").address;
+    const batch = createReportCellEditBatch(plan, [{ address, value: "after" }], "targeted");
+    const geometry = vi.spyOn(gridGeometry, "resolveGridLayout");
+    const contexts = [...indexSessionContexts(plan, batch.edits).values()];
+    expect(geometry).toHaveBeenCalledTimes(1);
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({ address, source: { rowKey: "179", field: "note" } });
+  });
+
+  it("resolves an explicit editable merged mirror by source and excludes a later readonly mirror", () => {
+    const { template, datasets } = fixture(), plan = paginateTemplate(template, datasets).plan;
+    const batch = edit(plan), source = batch.edits[0]!.source!;
+    const original = body(plan);
+    const table = { ...original.table!, columnKeys: ["id", "copy", "note"], source: { ...original.table!.source!, rowKey: "other" } };
+    const mirror = (editable: boolean): PlanComponent => ({ ...original, table, grid: { ...original.grid!, colWidthsMm: [20, 20, 20],
+      cells: [[{ text: "Merged", colSpan: 2 }, { text: "Explicit", source, editable }]] } });
+    const components = plan.pages[0]!.components;
+    components.push(mirror(true), mirror(false));
+    const contexts = [...indexSessionContexts(plan, batch.edits).values()];
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({ editable: true, value: "Explicit", address: { componentIndex: components.length - 2, columnIndex: 2 } });
   });
 
   it("rejects row-key edits, aborted or stale preparations and old-plan mutation while persistence is pending", async () => {
@@ -182,6 +210,46 @@ describe("proved local source reflow", () => {
     Object.defineProperty(plan, Symbol("host metadata"), { value: 1 });
     expect(await local.candidate(plan, edit(plan).edits)).toBeNull();
     expect(await createLocalSessionReflow(plan, [input], [undefined]).candidate(plan, edit(plan).edits)).toBeNull();
+  });
+
+  it("skips descriptor verification when values already require complete pagination", async () => {
+    const input = fixture(), plan = paginateTemplate(input.template, input.datasets).plan;
+    const local = createLocalSessionReflow(plan, [input], [undefined]);
+    const edits = edit(plan, "\nlayout-changing text").edits;
+    const probe = vi.spyOn(Object, "getOwnPropertyDescriptor");
+    expect(await local.candidate(plan, edits)).toBeNull();
+    expect(probe.mock.calls.some(([object]) => object === plan)).toBe(false);
+  });
+
+  it("checks the shared source after a slice yields before plan validation can read it", async () => {
+    const input = fixture(), datasets = { detail: Array.from({ length: 180 }, (_, index) => ({ id: String(index), note: "before" })) };
+    const plan = paginateTemplate(input.template, datasets).plan;
+    const local = createLocalSessionReflow(plan, [{ ...input, datasets }], [undefined]);
+    const change = createReportCellEditBatch(plan, [{ address: cell(plan, "0").address, value: "after" }], "slice");
+    const getter = vi.fn(() => false);
+    const pending = local.candidate(plan, change.edits);
+    Object.defineProperty(cell(plan, "179").cell, "editable", { get: getter, enumerable: true, configurable: true });
+    await expect(pending).resolves.toBeNull();
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it("admits a queued cancellation during a large local scan before validation", async () => {
+    const input = fixture(), datasets = { detail: Array.from({ length: 1_100 }, (_, index) => ({ id: String(index), note: "before" })) };
+    const plan = paginateTemplate(input.template, datasets).plan;
+    const local = createLocalSessionReflow(plan, [{ ...input, datasets }], [undefined]);
+    const change = createReportCellEditBatch(plan, [{ address: cell(plan, "1099").address, value: "after" }], "cancel-slice");
+    const controller = new AbortController();
+    const schema = vi.spyOn(validation, "validateRenderPlan");
+    const cancel = setTimeout(() => controller.abort(), 0);
+    try {
+      expect(await local.candidate(plan, change.edits, controller.signal)).toBeNull();
+      expect(controller.signal.aborted).toBe(true);
+      expect(schema).not.toHaveBeenCalled();
+      expect(cell(plan, "1099").value).toBe("before");
+    } finally {
+      clearTimeout(cancel);
+      schema.mockRestore();
+    }
   });
 
   it("keeps custom public registrations on their explicit rebuild callback", async () => {

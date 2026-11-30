@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount, type VueWrapper } from "@vue/test-utils";
 import ReportDocumentPreview from "../ReportDocumentPreview.vue";
-import { windowAt } from "./document-fixture";
-import type { ReportDocumentSource, ReportDocumentWindowRequest } from "../../server/document-source";
+import { page, windowAt } from "./document-fixture";
+import { createReportDocumentSource, type ReportDocumentSource, type ReportDocumentWindowRequest } from "../../server/document-source";
+import { createMemoryReportDocumentStore } from "../../server/document-store";
+import { RENDER_PLAN_SCHEMA_VERSION } from "../../schema/render-plan";
 import type { ReportRuntimeExportResult } from "../../server/types";
 import { createSSRApp, defineComponent, h } from "vue";
 import { renderToString } from "vue/server-renderer";
@@ -27,6 +29,47 @@ describe("remote page-window preview", () => {
     await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toContain("Page 10000")); expect(wrapper.find(".mrp-pageinfo").text()).toBe("10000 / 10000");
     expect(load).toHaveBeenCalledTimes(2); await expect((wrapper.vm as unknown as Handle).gotoPage(0)).rejects.toMatchObject({ code: "param" });
   });
+  it.each([1, 50])("leaves native scroll keys available at document boundaries (%i pages)", async pageCount => {
+    const load = vi.fn(async (input: ReportDocumentWindowRequest) => windowAt(input.fromPage, pageCount));
+    const wrapper = preview({ load });
+    const key = (value: string) => {
+      const event = new KeyboardEvent("keydown", { key: value, cancelable: true, bubbles: true });
+      wrapper.get(".mrp-body").element.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toContain("Page 1"));
+    expect(key("PageUp")).toBe(false);
+    expect(key("Home")).toBe(false);
+    if (pageCount > 1) {
+      expect(key("End")).toBe(true);
+      await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toContain("Page 50"));
+    }
+    expect(key("PageDown")).toBe(false);
+    expect(key("End")).toBe(false);
+    expect(load).toHaveBeenCalledTimes(pageCount === 1 ? 1 : 2);
+    expect(wrapper.emitted("loaded")).toHaveLength(pageCount === 1 ? 1 : 2);
+  });
+  it("retries a failed page in place against the already pinned version", async () => {
+    let unavailable = true;
+    const load = vi.fn(async (input: ReportDocumentWindowRequest) => {
+      if (input.fromPage === 24 && unavailable) throw new Error("Unavailable");
+      return windowAt(input.fromPage, 50);
+    });
+    const wrapper = preview({ load, export: vi.fn() });
+    await vi.waitFor(() => expect(wrapper.get(".mrp-pageinfo").text()).toBe("1 / 50"));
+    const handle = wrapper.vm as unknown as Handle;
+    await handle.gotoPage(50);
+    await handle.gotoPage(25);
+    expect(wrapper.get(".mrp-pageinfo").text()).toBe("50 / 50");
+    expect(wrapper.get('[role="alert"]').text()).toBe("Unavailable");
+    expect(wrapper.find(".mrp-export-trigger").exists()).toBe(false);
+    unavailable = false;
+    await wrapper.get(".mrp-document-error button").trigger("click");
+    await vi.waitFor(() => expect(wrapper.get(".mr-page").text()).toBe("Page 25"));
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.find(".mrp-export-trigger").exists()).toBe(true);
+    expect(load.mock.calls.map(([input]) => [input.fromPage, input.version])).toEqual([[0, undefined], [49, "v1"], [24, "v1"], [24, "v1"]]);
+  });
   it("preserves the displayed page after failure, refreshes versions explicitly, and never enables partial export", async () => {
     let fail = false, version = "v1";
     const wrapper = preview({ load: async input => { if (fail) throw new Error("Unavailable"); return windowAt(input.fromPage, 100, version); } });
@@ -50,6 +93,24 @@ describe("remote page-window preview", () => {
     const wrapper = preview({ load: async input => { const result = windowAt(input.fromPage, 2); result.manifest.state = failed ? "failed" : "building"; result.manifest.revision = failed ? 3 : 2; if (failed) result.manifest.failure = { code: "generation", message: "Stopped" }; return result; }, export: vi.fn() });
     await vi.waitFor(() => expect(wrapper.text()).toContain("生成中")); expect(wrapper.find(".mrp-export-trigger").exists()).toBe(false);
     failed = true; await (wrapper.vm as unknown as Handle).reload(); expect(wrapper.text()).toContain("生成已停止"); await vi.waitFor(() => expect(wrapper.text()).toContain("Page 1"));
+  });
+  it("renders the first committed page after refreshing the same building version", async () => {
+    const store = createMemoryReportDocumentStore(), identity = { scope: "tenant", id: "progressive" };
+    const initial = await store.create({ ...identity, version: "v1", plan: { schemaVersion: RENDER_PLAN_SCHEMA_VERSION } });
+    const wrapper = preview(createReportDocumentSource(store, identity));
+    await vi.waitFor(() => expect(wrapper.text()).toContain("生成中 · 已就绪 0 页"));
+    expect(wrapper.find(".mr-page").exists()).toBe(false);
+    const published = await store.append(initial.scope, initial.id, initial.version, initial.revision, page(0));
+    const handle = wrapper.vm as unknown as Handle;
+    await handle.reload();
+    expect(wrapper.text()).toContain("生成中 · 已就绪 1 页");
+    await vi.waitFor(() => expect(wrapper.find(".mr-page").exists()).toBe(true));
+    expect(wrapper.get(".mr-page").text()).toBe("Page 1");
+    const rendered = wrapper.get(".mr-page").element;
+    await store.complete(published.scope, published.id, published.version, published.revision);
+    await handle.reload();
+    expect(wrapper.text()).toContain("共 1 页");
+    expect(wrapper.get(".mr-page").element).toBe(rendered);
   });
   it("does not fetch document pages while rendering on the server", async () => {
     const load = vi.fn(async input => windowAt(input.fromPage));

@@ -1,5 +1,6 @@
-import { getReportEditSession, reportCellEditKey, ReportCellEditError, type RenderPlan, type ReportCellAddress, type ReportCellContext, type ReportCellEdit, type ReportCellInput, type ReportEditBatch, type ReportPreparedEdit } from "@agile-team/mach-report";
+import { getReportEditSession, reportCellEditKey, ReportCellEditError, type RenderPlan, type ReportCellAddress, type ReportCellContext, type ReportCellEdit, type ReportCellInput, type ReportCellSource, type ReportEditBatch, type ReportPreparedEdit } from "@agile-team/mach-report";
 import { createReportCellIndex } from "../../editing/context";
+import { sourceRowKey } from "../../editing/session-data";
 
 export interface HistoryEditTarget { edits: readonly ReportCellEdit[]; value: "previousValue" | "value" }
 export interface EditTransaction { batch: ReportEditBatch; contexts?: readonly ReportCellContext[]; prepared?: ReportPreparedEdit }
@@ -20,27 +21,75 @@ export function prepareCurrentTransaction(plan: RenderPlan, batch: ReportEditBat
   assertRecalculationReady(plan, stable);
   return stable ? getReportEditSession(plan)?.prepare(plan, batch, { signal }) : undefined;
 }
+export type EditCellIdentity = Pick<ReportCellEdit, "address" | "source" | "table">;
 export interface EditAddressResolver {
-  (edit: ReportCellEdit): ReportCellAddress | null;
-  all(edit: ReportCellEdit): ReportCellAddress[];
+  (edit: EditCellIdentity): ReportCellAddress | null;
+  all(edit: EditCellIdentity): ReportCellAddress[];
 }
-function visibleSourceContexts(plan: RenderPlan, cells: ReturnType<typeof createReportCellIndex>): Map<string, ReportCellContext[]> {
-  const index = new Map<string, ReportCellContext[]>();
+interface SourceGrid { pageIndex: number; componentIndex: number; rowCount: number; columnKeys: readonly string[] }
+
+function indexSourceGrids(plan: RenderPlan, cells: ReturnType<typeof createReportCellIndex>) {
+  const rows = new Map<string, SourceGrid[]>();
+  const explicit = new Map<string, ReportCellContext[]>();
   plan.pages.forEach((page, pageIndex) => page.components.forEach((component, componentIndex) => {
-    if (!component.grid) return;
-    for (const context of cells.entries(pageIndex, componentIndex)) {
-      if (!context.source) continue;
-      const key = reportCellEditKey(context), locations = index.get(key) ?? [];
-      locations.push(context); index.set(key, locations);
+    const grid = component.grid;
+    if (!grid) return;
+    // Explicit sources can override inherited fields and may sit at merged anchors.
+    if (grid.cells.some(row => row.some(cell => cell?.source !== undefined))) {
+      for (const context of cells.entries(pageIndex, componentIndex)) {
+        if (context.source) appendLocation(explicit, reportCellEditKey(context), context);
+      }
+      return;
+    }
+    const table = component.table, source = table?.source, rowKey = source?.rowKey;
+    if (source && rowKey !== undefined) {
+      appendLocation(rows, sourceRowKey({ ...source, rowKey }), { pageIndex, componentIndex, rowCount: grid.cells.length, columnKeys: table.columnKeys });
     }
   }));
-  return index;
+  return { rows, explicit };
+}
+
+function appendLocation<T>(index: Map<string, T[]>, key: string, location: T): void {
+  const locations = index.get(key);
+  if (locations) locations.push(location);
+  else index.set(key, [location]);
+}
+
+function inheritedContexts(source: Readonly<ReportCellSource>, locations: readonly SourceGrid[], resolve: (address: ReportCellAddress) => ReportCellContext | null): ReportCellContext[] {
+  const found: ReportCellContext[] = [];
+  for (const { pageIndex, componentIndex, rowCount, columnKeys } of locations) {
+    const columns: number[] = [];
+    for (let columnIndex = 0; columnIndex < columnKeys.length; columnIndex++) {
+      if (columnKeys[columnIndex] === source.field) columns.push(columnIndex);
+    }
+    if (!columns.length) continue;
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+      for (const columnIndex of columns) {
+        const context = resolve({ pageIndex, componentIndex, rowIndex, columnIndex });
+        if (context?.source) found.push(context);
+      }
+    }
+  }
+  return found;
+}
+
+function inPlanOrder(left: ReportCellContext, right: ReportCellContext): number {
+  const a = left.address, b = right.address;
+  return a.pageIndex - b.pageIndex || a.componentIndex - b.componentIndex || a.rowIndex - b.rowIndex || a.columnIndex - b.columnIndex;
 }
 /** One source index per publication/paint; every mirror is marked, while navigation prefers its original table. */
 export function createEditAddressResolver(plan: RenderPlan, cells = createReportCellIndex(plan)): EditAddressResolver {
-  const resolve = cells.resolve, index = visibleSourceContexts(plan, cells);
-  function contexts(edit: ReportCellEdit): readonly ReportCellContext[] {
-    if (edit.source) return index.get(reportCellEditKey(edit)) ?? [];
+  const resolve = cells.resolve;
+  let index: ReturnType<typeof indexSourceGrids> | undefined;
+  function contexts(edit: EditCellIdentity): readonly ReportCellContext[] {
+    if (edit.source) {
+      index ??= indexSourceGrids(plan, cells);
+      const direct = index.explicit.get(reportCellEditKey(edit));
+      const rows = index.rows.get(sourceRowKey(edit.source));
+      if (!rows) return direct ?? [];
+      const inherited = inheritedContexts(edit.source, rows, resolve);
+      return direct ? [...direct, ...inherited].sort(inPlanOrder) : inherited;
+    }
     const context = resolve(edit.address);
     if (!context) return [];
     return !edit.table || reportCellEditKey(context) === reportCellEditKey(edit) ? [context] : [];

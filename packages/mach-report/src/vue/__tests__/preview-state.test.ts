@@ -196,6 +196,40 @@ describe("真实预览组件的父页面状态句柄", () => {
     expect(state).toMatchObject({ exporting: null, canExport: true, error: null });
   });
 
+  it("后启动的导出结束后会继续显示并允许取消仍在运行的 PDF", async () => {
+    const pdf = deferred<Uint8Array>();
+    const exporter = Object.assign(vi.fn(() => pdf.promise), { checkFont: defaultExporter().checkFont });
+    const { report, state, mountParent } = session({ exporter });
+    const wrapper = mountParent();
+    await settle();
+    const pending = report.exportAs("pdf");
+    await settle();
+    expect(exporter).toHaveBeenCalledOnce();
+    const pdfTaskId = state.task?.taskId;
+    await report.exportAs("html");
+    await nextTick();
+    expect(state.exporting).toBe("PDF");
+    expect(state.task).toMatchObject({ taskId: pdfTaskId, status: "running", cancellable: true });
+    await wrapper.get(".mrp-task-status button").trigger("click");
+    await pending;
+    pdf.resolve(pdfBytes);
+    await settle();
+    expect(state.task).toMatchObject({ taskId: pdfTaskId, status: "cancelled" });
+    expect(state.exporting).toBeNull();
+    expect(state.error).toBeNull();
+    expect(URL.createObjectURL).toHaveBeenCalledOnce();
+  });
+
+  it("Word 和 doc 别名共享同一次导出，完成后允许再次下载", async () => {
+    const { report, mountParent } = session();
+    mountParent();
+    await settle();
+    await Promise.all([report.exportAs("word"), report.exportAs("doc")]);
+    expect(URL.createObjectURL).toHaveBeenCalledOnce();
+    await report.exportAs("word");
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(2);
+  });
+
   it("PDF 导出错误不丢计划，后续成功恢复错误和导出能力", async () => {
     const exporter = Object.assign(vi.fn<(plan: RenderPlan) => Promise<Uint8Array>>()
       .mockRejectedValueOnce(new Error("font cannot encode text"))

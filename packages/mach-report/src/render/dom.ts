@@ -13,6 +13,7 @@ import { mmToPx, round } from "../units";
 import { resolveGridLayout, type GridCellBox, type GridLayout } from "./grid-geometry";
 import { resolveGridStrokes, type GridStroke } from "./grid-strokes";
 import { createDomViewportContext, type PreviewFrozenPanes } from "./dom-viewport";
+import { bindWindowTextDelta } from "./preview-grid-delta";
 import type { ReportViewport } from "./viewport-index";
 export type { ReportViewport } from "./viewport-index";
 
@@ -519,6 +520,7 @@ export function createPageViewportRenderer(page: PlanPage, dpi: number, options:
   const settings = { ...options }, context = createDomViewportContext();
   viewportContexts.set(settings, context);
   const element = renderPage(page, dpi, settings, doc);
+  bindWindowTextDelta(element, changes => context.patchText(changes, page.components));
   return { element, update(viewport: ReportViewport, retained?: { componentIndex: number; rowIndex: number; columnIndex: number }, frozen?: PreviewFrozenPanes): boolean {
     return context.update(viewport, retained && page.components[retained.componentIndex], retained, frozen);
   } };

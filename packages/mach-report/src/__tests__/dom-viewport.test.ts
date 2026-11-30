@@ -2,10 +2,27 @@ import { describe, expect, it } from "vitest";
 import { createPageViewportRenderer, renderPage } from "../render/dom";
 import { resolveGridLayout } from "../render/grid-geometry";
 import { createGridViewportIndex, checkedViewport } from "../render/viewport-index";
-import type { PlanPage } from "../schema/render-plan";
+import { patchPreviewGridText } from "../render/preview-grid-delta";
+import { getReportCellContext } from "../editing/context";
+import { applyReportSourceMetadata } from "../editing/result";
+import { sourceDatasetKey } from "../editing/session-data";
+import type { GridCell, PlanComponent, PlanPage } from "../schema/render-plan";
 function page(): PlanPage {
   return { layout: "wide", pageWidthMm: 2000, pageHeightMm: 1000, components: [{ kind: "rect", leftMm: 10, topMm: 10, widthMm: 2000, heightMm: 1000,
     grid: { colWidthsMm: Array(200).fill(10), rowHeightsMm: Array(100).fill(10), cells: Array.from({ length: 100 }, (_, row) => Array.from({ length: 200 }, (_, column) => ({ text: `${row}:${column}` }))) } }] };
+}
+function editFixture(): PlanPage {
+  const title: PlanComponent = { kind: "text", leftMm: 1, topMm: 1, widthMm: 200, heightMm: 10, text: "Title" };
+  const body: PlanComponent = { kind: "rect", leftMm: 0, topMm: 15, widthMm: 2000, heightMm: 10,
+    table: { id: "data", role: "body", rowIndex: 0, columnKeys: Array.from({ length: 200 }, (_, column) => "field" + column),
+      source: { datasetId: "detail", rowKey: "row", revision: 1, sourceToken: "first" } },
+    grid: { colWidthsMm: Array<number>(200).fill(10), cells: [Array.from({ length: 200 }, (_, column) => ({ text: "C" + column, value: "C" + column }))] } };
+  return { layout: "wide", pageWidthMm: 2050, pageHeightMm: 100, components: [title, body] };
+}
+function withTextEdits(before: PlanPage, edits: ReadonlyArray<readonly [number, Partial<GridCell>]>): PlanPage {
+  const [title, body] = before.components, grid = body!.grid!, row = [...grid.cells[0]!];
+  for (const [column, edit] of edits) row[column] = { ...row[column], ...edit };
+  return { ...before, components: [title!, { ...body!, grid: { ...grid, cells: [row] } }] };
 }
 describe("two-dimensional preview window", () => {
   it("unions frozen headers and columns with the window, keeping real cells and bounded DOM", () => {
@@ -19,6 +36,9 @@ describe("two-dimensional preview window", () => {
     view.update({ leftMm: 1300, topMm: 500, widthMm: 60, heightMm: 60 }, undefined, frozen);
     expect(view.element.querySelector('td[data-mr-row-index="50"][data-mr-column-index="0"]')).toBe(pinned);
     expect(view.element.querySelectorAll("td").length).toBeLessThan(250);
+    view.update({ leftMm: 1300, topMm: 500, widthMm: 60, heightMm: 60 }, undefined, { ...frozen, maxHeaderHeightMm: 5 });
+    expect(view.element.querySelector('td[data-mr-row-index="0"]')).toBeNull();
+    expect(view.element.querySelector('td[data-mr-row-index="50"][data-mr-column-index="0"]')).toBe(pinned);
     view.update({ leftMm: 1300, topMm: 500, widthMm: 60, heightMm: 60 });
     expect(view.element.querySelector('td[data-mr-row-index="50"][data-mr-column-index="0"]')).toBeNull();
     expect(JSON.stringify(input)).toBe(before);
@@ -109,5 +129,79 @@ describe("two-dimensional preview window", () => {
     expect(index.cells({ leftMm: 100, topMm: 100, widthMm: 1, heightMm: 1 })).toEqual([]);
     expect(() => checkedViewport({ leftMm: NaN, topMm: 0, widthMm: 10, heightMm: 10 })).toThrow(RangeError);
     expect(() => checkedViewport({ leftMm: 0, topMm: 0, widthMm: -1, heightMm: 10 })).toThrow(RangeError);
+  });
+
+  it("patches proven plain text changes without replacing viewport nodes and retains offscreen changes", () => {
+    const initial = editFixture(), view = createPageViewportRenderer(initial, 96, {}, document);
+    const window = { leftMm: 0, topMm: 0, widthMm: 60, heightMm: 60 }, frozen = { frozenColumns: 2, freezeHeaders: true };
+    view.update(window, undefined, frozen);
+    const first = view.element.querySelector('td[data-mr-column-index="0"]')!;
+    const neighbor = view.element.querySelector('td[data-mr-column-index="1"]')!;
+    const edge = view.element.querySelector(".mr-grid-edge");
+    const mounted = view.element.querySelectorAll("td").length;
+    const before = JSON.stringify(initial);
+    const later = withTextEdits(initial, [[0, { text: "edited", value: "edited" }], [180, { text: "offscreen", value: "offscreen" }]]);
+    expect(view.element.querySelector('td[data-mr-column-index="180"]')).toBeNull();
+    expect(patchPreviewGridText(view.element, initial, later)).toBe(true);
+    expect(view.element.querySelectorAll("td")).toHaveLength(mounted);
+    expect(view.element.querySelector('td[data-mr-column-index="0"]')).toBe(first);
+    expect(view.element.querySelector('td[data-mr-column-index="1"]')).toBe(neighbor);
+    expect(view.element.querySelector(".mr-grid-edge")).toBe(edge);
+    expect(first.textContent).toBe("edited");
+    expect(JSON.stringify(initial)).toBe(before);
+    view.update({ ...window, leftMm: 1800 }, undefined, frozen);
+    expect(view.element.querySelector('td[data-mr-column-index="180"]')?.textContent).toBe("offscreen");
+    const next = withTextEdits(later, [[0, { text: "edited again", value: "edited again" }]]);
+    expect(patchPreviewGridText(view.element, later, next)).toBe(true);
+    expect(first.textContent).toBe("edited again");
+    const complete = renderPage(next, 96, {}, document);
+    const rendered = complete.querySelector<HTMLElement>('td[data-mr-column-index="0"]')!;
+    expect(rendered.getAttribute("style")).toBe(first.getAttribute("style"));
+    expect(rendered.textContent).toBe(first.textContent);
+  });
+
+  it("uses the complete rendering path for value alignment, corner geometry, rich content and active targets", () => {
+    const initial = editFixture(), element = renderPage(initial, 96, {}, document);
+    const first = element.querySelector('td[data-mr-column-index="0"]')!;
+    const next = withTextEdits(initial, [[0, { text: "local", value: "local" }]]);
+    expect(patchPreviewGridText(element, initial, next)).toBe(true);
+    expect(first.textContent).toBe("local");
+    for (const edit of [{ value: 12, text: "12" }, { colSpan: 2 }, { formula: "A2" }, { richParagraphs: [] }, { style: { backgroundColor: "#fff" } }]) {
+      const incompatible = withTextEdits(next, [[0, edit]]);
+      expect(patchPreviewGridText(element, next, incompatible)).toBe(false);
+    }
+    expect(patchPreviewGridText(element, next, { ...next, pageHeightMm: 110 })).toBe(false);
+    expect(patchPreviewGridText(element, next, structuredClone(next))).toBe(false);
+    const editor = document.createElement("input");
+    element.querySelector('td[data-mr-column-index="1"]')!.append(editor);
+    const mutations = withTextEdits(next, [[0, { text: "valid" }], [1, { text: "editing" }]]);
+    expect(patchPreviewGridText(element, next, mutations)).toBe(false);
+    expect(first.textContent).toBe("local");
+    expect(editor.parentNode).toBe(element.querySelector('td[data-mr-column-index="1"]'));
+  });
+
+  it("preserves receipt-only fragments and resolves subsequent edits against the committed source metadata", () => {
+    const first = editFixture(), second = editFixture();
+    second.components[1]!.table!.source!.rowKey = "other";
+    second.components[1]!.table!.rowIndex = 1;
+    const before = { schemaVersion: "test", pages: [first, second] };
+    const edited = { ...before, pages: [withTextEdits(first, [[0, { text: "new value", value: "new value" }]]), second] };
+    const updated = applyReportSourceMetadata(edited, new Map([[sourceDatasetKey({ datasetId: "detail" }), { revision: 2, sourceToken: "second" }]]));
+    for (const [pageIndex, page] of before.pages.entries()) {
+      const view = createPageViewportRenderer(page, 96, {}, document);
+      view.update({ leftMm: 0, topMm: 0, widthMm: 60, heightMm: 60 });
+      const cell = view.element.querySelector("td")!;
+      expect(patchPreviewGridText(view.element, page, updated.pages[pageIndex]!)).toBe(true);
+      expect(view.element.querySelector("td")).toBe(cell);
+      expect(cell.textContent).toBe(pageIndex ? "C0" : "new value");
+      const address = { pageIndex, componentIndex: 1, rowIndex: 0, columnIndex: 0 };
+      expect(getReportCellContext(updated, address)?.source).toMatchObject({ datasetId: "detail", rowKey: pageIndex ? "other" : "row", revision: 2, sourceToken: "second" });
+      expect(getReportCellContext(before, address)?.source).toMatchObject({ revision: 1, sourceToken: "first" });
+    }
+    const accepted = updated.pages[0]!, body = accepted.components[1]!;
+    const unrelated = { ...accepted, components: [accepted.components[0]!, {
+      ...body, table: { ...body.table!, source: { ...body.table!.source!, rowKey: "unrelated" } }
+    }] };
+    expect(patchPreviewGridText(renderPage(first, 96, {}, document), first, unrelated)).toBe(false);
   });
 });

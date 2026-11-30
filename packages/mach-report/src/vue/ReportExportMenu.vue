@@ -14,7 +14,7 @@ const props = defineProps<{
   actions?: readonly { id: string; label: string; description?: string; disabled?: boolean }[];
 }>();
 const emit = defineEmits<{ (e: "export", format: ReportExportFormat): void; (e: "action", id: string): void }>();
-const { opened, root, trigger, panel, close, onKeydown } = usePopover();
+const { opened, root, trigger, panel, close, onKeydown } = usePopover({ focusOnOpen: false });
 const popupStyle = usePopoverBounds(opened, root, 220);
 const choices = computed(() => [
   { format: "xlsx" as const, label: props.messages.exportExcel, extension: ".xlsx" },
@@ -32,17 +32,32 @@ function chooseAction(id: string): void {
   if (props.busy || props.actions?.find(action => action.id === id)?.disabled) return;
   emit("action", id); close(true);
 }
+function menuItems(): HTMLButtonElement[] {
+  return [...(panel.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])];
+}
+function openMenu(last = false): void {
+  opened.value = true;
+  void nextTick(() => {
+    if (!opened.value) return;
+    const items = menuItems();
+    items[last ? items.length - 1 : 0]?.focus();
+  });
+}
+function toggleMenu(): void {
+  if (opened.value) close();
+  else openMenu();
+}
 function openWithKeyboard(event: KeyboardEvent): void {
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  event.preventDefault(); opened.value = true;
-  if (event.key === "ArrowUp") void nextTick(() => panel.value?.querySelector<HTMLElement>("button:last-child")?.focus());
+  event.preventDefault();
+  openMenu(event.key === "ArrowUp");
 }
 function navigate(event: KeyboardEvent): void {
   if (event.key === "Tab") { close(); return; }
   const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
   if (!keys.includes(event.key)) return;
   event.preventDefault(); event.stopPropagation();
-  const items = [...(panel.value?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
+  const items = menuItems();
   const index = items.indexOf(document.activeElement as HTMLButtonElement);
   const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
   items[next]?.focus();
@@ -50,7 +65,7 @@ function navigate(event: KeyboardEvent): void {
 </script>
 <template>
   <div v-if="choices.length || actions?.length" ref="root" class="mrp-export-menu" @keydown="onKeydown">
-    <button ref="trigger" type="button" class="mrp-nav mrp-export-trigger" :disabled="busy" aria-haspopup="menu" :aria-expanded="opened" @click="opened = !opened" @keydown="openWithKeyboard">
+    <button ref="trigger" type="button" class="mrp-nav mrp-export-trigger" :disabled="busy" aria-haspopup="menu" :aria-expanded="opened" @click="toggleMenu" @keydown="openWithKeyboard">
       <ReportIcon name="download" />{{ messages.exportMenu ?? "导出" }}<ReportIcon name="chevron-down" :size="12" />
     </button>
     <div v-if="opened" ref="panel" class="mrp-export-panel" :style="popupStyle" role="menu" :aria-label="messages.exportMenu ?? '导出'" @keydown="navigate">

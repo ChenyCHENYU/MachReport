@@ -67,6 +67,33 @@ test("只读报表保留表头语义，跨片段 Tab 可达且末格允许离开
   await expect(root.locator(".mrp-body")).toBeFocused();
 });
 
+test("末格按 Escape 返回单元格，提交后 Tab 进入下一个可用控件", async ({ page }) => {
+  await mountWorkflow(page);
+  const root = page.locator("#workflow-fixture");
+  await page.evaluate(async () => {
+    const after = document.createElement("button");
+    after.id = "after-cell-save";
+    after.textContent = "后续填报控件";
+    const unavailable = document.createElement("button");
+    unavailable.disabled = true;
+    document.querySelector("#workflow-fixture .mrp-body")!.after(unavailable, after);
+    await (window as FixtureWindow).__mrWorkflow.report.focusCell({ pageIndex: 0, componentIndex: 120, rowIndex: 0, columnIndex: 3 });
+  });
+  const cell = root.locator(".mrp-cell-focus");
+  await cell.press("F2");
+  const editor = root.getByRole("textbox", { name: "编辑单元格", exact: true });
+  await editor.fill("取消的内容");
+  await editor.press("Escape");
+  await expect(cell).toBeFocused();
+  await expect(cell).toHaveText("模拟验收数据");
+  await cell.press("F2");
+  await editor.fill("已保存");
+  await editor.press("Tab");
+  await expect(root.getByRole("button", { name: "后续填报控件", exact: true })).toBeFocused();
+  await expect(root.locator(".mrp-cell-modified")).toContainText("已保存");
+  expect(await page.evaluate(() => (window as FixtureWindow).__mrWorkflow.saves.length)).toBe(1);
+});
+
 test("搜索支持重新聚焦、Enter导航、Esc退出且忽略IME确认", async ({ page }) => {
   await mountWorkflow(page, true);
   const root = page.locator("#workflow-fixture");

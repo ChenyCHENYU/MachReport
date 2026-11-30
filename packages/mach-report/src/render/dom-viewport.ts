@@ -1,6 +1,9 @@
 import type { PlanComponent, PlanGrid } from "../schema/render-plan";
 import { resolveGridLayout, type GridCellBox, type GridLayout } from "./grid-geometry";
+import { frozenColumnCount } from "./frozen-columns";
+import { fittingHeaderHeight, frozenHeaderHeight } from "./frozen-headers";
 import { resolveGridStrokes, type GridStroke } from "./grid-strokes";
+import { previewTextPayload, writePreviewPayload, type GridTextDelta } from "./preview-grid-delta";
 import { createGridViewportIndex, createGridStrokeViewportIndex, checkedViewport, type ReportViewport } from "./viewport-index";
 
 export interface ViewportGridMount {
@@ -15,14 +18,39 @@ export interface ViewportGridMount {
   drawEdges(strokes: GridStroke[]): HTMLElement[];
   edgeHost: HTMLElement;
 }
-export interface PreviewFrozenPanes { frozenColumns?: number; freezeHeaders?: boolean }
-interface MountedGrid { component: PlanComponent; update(viewport: ReportViewport, retained?: { rowIndex: number; columnIndex: number }, frozen?: PreviewFrozenPanes): boolean }
+export interface PreviewFrozenPanes {
+  frozenColumns?: number;
+  freezeHeaders?: boolean;
+  /** Maximum physical height of the frozen header area, expressed in report millimetres. */
+  maxHeaderHeightMm?: number;
+}
+interface TextWrite { box: GridCellBox; cell: GridCellBox["cell"]; payload?: HTMLElement }
+interface MountedGrid {
+  component: PlanComponent;
+  textWrites(changes: GridTextDelta["cells"]): TextWrite[] | undefined;
+  update(viewport: ReportViewport, retained?: { rowIndex: number; columnIndex: number }, frozen?: PreviewFrozenPanes): boolean;
+}
 
 /** Per-page lifetime: no global geometry, DOM or business-value cache. */
 export function createDomViewportContext() {
   const grids: MountedGrid[] = [];
   return {
     mount(input: ViewportGridMount): void { grids.push(mountGrid(input)); },
+    patchText(changes: readonly GridTextDelta[], components: readonly PlanComponent[]): boolean {
+      const writes: TextWrite[] = [];
+      for (const delta of changes) {
+        const component = components[delta.componentIndex];
+        const matching = grids.filter(grid => grid.component === component);
+        const staged = matching.length === 1 ? matching[0]!.textWrites(delta.cells) : undefined;
+        if (!staged) return false;
+        writes.push(...staged);
+      }
+      for (const { box, cell, payload } of writes) {
+        box.cell = cell;
+        if (payload) writePreviewPayload(payload, cell.text ?? "");
+      }
+      return true;
+    },
     update(viewport: ReportViewport, component?: PlanComponent, retained?: { rowIndex: number; columnIndex: number }, frozen?: PreviewFrozenPanes): boolean {
       checkedViewport(viewport);
       let changed = false;
@@ -78,42 +106,51 @@ function orderChildren(parent: HTMLElement, elements: HTMLElement[]): void {
     else parent.insertBefore(element, next);
   }
 }
-function headerHeight(component: PlanComponent, layout: GridLayout): number {
-  return component.table?.role === "header" ? component.heightMm : layout.rows[0]?.size ?? 0;
-}
-function frozenWindows(window: ReportViewport, layout: GridLayout, component: PlanComponent, panes: PreviewFrozenPanes): ReportViewport[] {
+function frozenWindows(window: ReportViewport, layout: GridLayout, panes: PreviewFrozenPanes, viewportWidthMm: number, headerHeightMm: number): ReportViewport[] {
   const windows = [window];
-  const header = panes.freezeHeaders && (component.table?.role === "header" || !component.table);
-  const top = headerHeight(component, layout);
-  if (header) windows.push({ ...window, topMm: 0, heightMm: Math.max(0, top - 0.0001) });
-  const count = Math.max(0, Math.min(20, Math.floor(panes.frozenColumns ?? 0))) || 0;
-  if (!count || !layout.columns.length) return windows;
-  const last = layout.columns[Math.min(count, layout.columns.length) - 1]!;
+  const top = Math.max(0, headerHeightMm - 0.0001);
+  if (top) windows.push({ ...window, topMm: 0, heightMm: top });
+  const count = frozenColumnCount(layout.columns, panes.frozenColumns, viewportWidthMm);
+  if (!count) return windows;
+  const last = layout.columns[count - 1]!;
   const left = { ...window, leftMm: 0, widthMm: Math.max(0, last.pos + last.size - 0.0001) };
   windows.push(left);
-  if (header) windows.push({ ...left, topMm: 0, heightMm: Math.max(0, top - 0.0001) });
+  if (top) windows.push({ ...left, topMm: 0, heightMm: top });
   return windows;
 }
 function mountGrid(input: ViewportGridMount): MountedGrid {
   const layout = resolveGridLayout(input.grid, input.component.widthMm, input.component.heightMm);
+  const headerHeightMm = frozenHeaderHeight(input.component, layout);
   const byAddress = new Map(layout.cells.map(box => [`${box.ri}:${box.ci}`, box]));
   const index = createGridViewportIndex(layout), cells = new Map<GridCellBox, HTMLElement>(), rows = new Map<number, HTMLTableRowElement>();
   const edges = createGridStrokeViewportIndex(resolveGridStrokes(layout, input.component));
   input.table.setAttribute("aria-rowcount", String(layout.rows.length)); input.table.setAttribute("aria-colcount", String(layout.columns.length));
   let previous = "", previousEdges = "";
-  function visibleBoxes(window: ReportViewport, frozen?: PreviewFrozenPanes): GridCellBox[] {
+  function visibleBoxes(window: ReportViewport, viewportWidthMm: number, activeHeaderHeight: number, frozen?: PreviewFrozenPanes): GridCellBox[] {
     const boxes = new Set<GridCellBox>();
-    for (const area of frozenWindows(window, layout, input.component, frozen ?? {})) for (const box of index.cells(area)) boxes.add(box);
+    for (const area of frozenWindows(window, layout, frozen ?? {}, viewportWidthMm, activeHeaderHeight)) for (const box of index.cells(area)) boxes.add(box);
     return [...boxes];
   }
-  return { component: input.component, update(viewport, retained, frozen) {
+  function textWrites(changes: GridTextDelta["cells"]): TextWrite[] | undefined {
+    const result: TextWrite[] = [];
+    for (const { column, before, after } of changes) {
+      const box = byAddress.get(`0:${column}`);
+      if (!box || box.cell !== before) return;
+      const element = cells.get(box), payload = element && previewTextPayload(element);
+      if (element && !payload) return;
+      result.push({ box, cell: after, payload });
+    }
+    return result;
+  }
+  return { component: input.component, textWrites, update(viewport, retained, frozen) {
     const window = localViewport(viewport, input.component);
-    const boxes = visibleBoxes(window, frozen), pinned = retained && byAddress.get(`${retained.rowIndex}:${retained.columnIndex}`);
+    const activeHeaderHeight = frozen?.freezeHeaders ? fittingHeaderHeight(headerHeightMm, frozen.maxHeaderHeightMm ?? Infinity) : 0;
+    const boxes = visibleBoxes(window, viewport.widthMm, activeHeaderHeight, frozen), pinned = retained && byAddress.get(`${retained.rowIndex}:${retained.columnIndex}`);
     if (pinned && !boxes.includes(pinned)) boxes.push(pinned);
     boxes.sort((a, b) => a.ri - b.ri || a.ci - b.ci);
     const key = boxes.map(box => `${box.ri}:${box.ci}`).join(";");
     // A frozen list header keeps its real border strokes when the body scrolls beyond its original Y position.
-    const edgeWindow = frozen?.freezeHeaders && input.component.table?.role === "header"
+    const edgeWindow = activeHeaderHeight && input.component.table?.role === "header"
       ? { ...window, topMm: 0, heightMm: input.component.heightMm } : window;
     const visibleEdges = edges(edgeWindow), edgeKey = visibleEdges.map(edge => `${edge.kind}:${edge.pos}:${edge.from}:${edge.to}`).join(";");
     const changed = key !== previous, edgesChanged = edgeKey !== previousEdges;

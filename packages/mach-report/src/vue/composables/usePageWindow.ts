@@ -3,7 +3,7 @@ import type { PlanPage, RenderPlan } from "@agile-team/mach-report";
 import { createPageWindowIndex } from "../../render/page-window-index";
 
 /** 页级虚拟化；页几何按计划引用缓存，滚动仅更新坐标，不遍历整个计划。 */
-export function usePageWindow(
+export function createPageWindow(
   plan: Ref<RenderPlan | null>,
   zoom: Ref<number>,
   options: { pxPerMm?: number; gapPx?: number | Ref<number>; overscan?: number | Ref<number> } = {}
@@ -43,6 +43,10 @@ export function usePageWindow(
     viewportHeight.value = vp.clientHeight || 800;
   }
 
+  function prepareViewportTop(top: number): void {
+    scrollTop.value = Math.max(0, top);
+  }
+
   function scrollToPage(vp: HTMLElement, index: number): void {
     vp.scrollTop = geometry.value.offsetAt(index) * zoom.value;
     // Short labels near the end cannot always align to the viewport's top.
@@ -80,9 +84,18 @@ export function usePageWindow(
   onScopeDispose(destroy);
 
   return {
-    contentSize, windowRange, visiblePages, makeScrollHandler, refreshViewport,
+    contentSize, windowRange, visiblePages, makeScrollHandler, refreshViewport, prepareViewportTop,
     scrollToPage,
     pageOffsetPx: (index: number) => geometry.value.offsetAt(index),
     destroy
   };
+}
+
+export function usePageWindow(
+  plan: Ref<RenderPlan | null>,
+  zoom: Ref<number>,
+  options: { pxPerMm?: number; gapPx?: number | Ref<number>; overscan?: number | Ref<number> } = {}
+) {
+  const { prepareViewportTop: _prepareViewportTop, ...window } = createPageWindow(plan, zoom, options);
+  return window;
 }

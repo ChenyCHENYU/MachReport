@@ -76,6 +76,45 @@ test("raster export rejects broken images and cancels an adapter that ignores Ab
   expect(result).toEqual({ failed: true, warnings: ["image-decode-failed"], aborted: true });
 });
 
+test("dense asynchronous raster cancels during one page and completes with the same pixels", async ({ page }) => {
+  await page.goto("http://localhost:8610");
+  const result = await page.evaluate(async (canvasUrl) => {
+    const { renderPlanToCanvas, renderPlanToCanvasAsync, renderPlanToImages } = await import(/* @vite-ignore */ canvasUrl) as typeof import("../packages/mach-report/src/render/canvas");
+    const rows = 90, columns = 50;
+    const plan = { schemaVersion: "raster-checkpoint", pages: [{ pageWidthMm: 250, pageHeightMm: 270, components: [{
+      kind: "rect" as const, leftMm: 0, topMm: 0, widthMm: 250, heightMm: 270,
+      grid: { paddingMm: 0, cells: Array.from({ length: rows }, (_, row) => Array.from({ length: columns }, (_, column) => ({
+        text: "X", style: { fontSize: 5, ...(row % 2 ? { backgroundColor: "#d9eafa" } : {}), ...(column === 0 ? { borderColor: "#274868" } : {}) },
+        ...(row === 0 && column === 0 ? { children: [{ kind: "rect" as const, leftMm: 0, topMm: 0, widthMm: 1, heightMm: 1, style: { backgroundColor: "#9b3346" } }] } : {})
+      }))) }
+    }] }] };
+    const prototype = CanvasRenderingContext2D.prototype, nativeFill = prototype.fillText;
+    const abort = new AbortController();
+    let painted = 0, atAbort = 0, canvas: HTMLCanvasElement | undefined, code: string | undefined;
+    prototype.fillText = function (text, x, y, maxWidth) {
+      if (++painted === 1) {
+        canvas = this.canvas;
+        setTimeout(() => { atAbort = painted; abort.abort(); }, 0);
+      }
+      if (maxWidth === undefined) nativeFill.call(this, text, x, y);
+      else nativeFill.call(this, text, x, y, maxWidth);
+    };
+    try { await renderPlanToImages(plan, { dpr: 0.75, signal: abort.signal }); }
+    catch (error) { code = error instanceof Error ? error.name : undefined; }
+    finally { prototype.fillText = nativeFill; }
+    const pixels = (page: HTMLCanvasElement) => page.getContext("2d")!.getImageData(0, 0, page.width, page.height).data;
+    const before = pixels(renderPlanToCanvas(plan, { dpr: 0.75 }).canvases[0]!);
+    const after = pixels((await renderPlanToCanvasAsync(plan, { dpr: 0.75 })).canvases[0]!);
+    return { code, painted, atAbort, cells: rows * columns, released: canvas?.width === 0 && canvas.height === 0,
+      samePixels: before.length === after.length && before.every((value, index) => value === after[index]) };
+  }, canvasUrl);
+  expect(result.code).toBe("AbortError");
+  expect(result.atAbort).toBeGreaterThan(0);
+  expect(result.atAbort).toBeLessThan(result.cells);
+  expect(result.painted).toBe(result.atAbort);
+  expect(result).toMatchObject({ released: true, samePixels: true });
+});
+
 test("Canvas font, italic, spacing and right anchor agree with the actual measured width", async ({ page }) => {
   await page.goto("http://localhost:8610");
   const measureUrl = `/@fs${fileURLToPath(new URL("../packages/mach-report/src/layout/textwrap.ts", import.meta.url))}`;

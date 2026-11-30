@@ -5,6 +5,7 @@ import { assertOutputActive, type OutputTaskOptions } from "./progress";
 import { createDiagnosticCollector, DEFAULT_DIAGNOSTIC_LIMIT, type DiagnosticSummary } from "./diagnostic-collector";
 export type { DiagnosticSummary } from "./diagnostic-collector";
 import { notifyOutputDiagnostic } from "./diagnostic-notification";
+import type { OutputPageRange } from "./page-range";
 import type { ComponentStyle, GridCell, PlanComponent, RenderPlan } from "../schema/render-plan";
 import { isImageBackedComponent } from "../schema/render-plan";
 
@@ -157,9 +158,11 @@ function collectGridDiagnostics(comp: PlanComponent, format: OutputFormat, pageI
     }
 }
 
-function visitOutputCapabilities(plan: RenderPlan, format: OutputFormat, diagnostics: DiagnosticSink): void {
-  assertBoundedRenderTree(plan);
-  plan.pages.forEach((page, pageIndex) => page.components.forEach((comp, componentIndex) => collectComponentDiagnostics(comp, format, pageIndex, componentIndex, [], diagnostics, new Set())));
+function visitOutputCapabilities(plan: RenderPlan, format: OutputFormat, diagnostics: DiagnosticSink, range: OutputPageRange = { start: 0, end: plan.pages.length - 1 }): void {
+  assertBoundedRenderTree(plan, undefined, range);
+  for (let pageIndex = range.start; pageIndex <= range.end; pageIndex++) {
+    plan.pages[pageIndex]!.components.forEach((comp, componentIndex) => collectComponentDiagnostics(comp, format, pageIndex, componentIndex, [], diagnostics, new Set()));
+  }
 }
 
 /** Complete enumeration retained for callers that explicitly need every issue location. */
@@ -177,7 +180,7 @@ export function inspectOutputCapabilitiesSummary(plan: RenderPlan, format: Outpu
 }
 
 /** Shared codec sink; default detail semantics remain complete unless explicitly bounded. */
-export function collectOutputDiagnostics(plan: RenderPlan, format: OutputFormat, options: OutputDiagnosticOptions, initial?: { diagnostics: readonly OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }) {
+export function collectOutputDiagnostics(plan: RenderPlan, format: OutputFormat, options: OutputDiagnosticOptions, initial?: { diagnostics: readonly OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }, range?: OutputPageRange) {
   assertOutputActive(options.signal);
   const collector = createDiagnosticCollector<OutputDiagnostic>(options.diagnosticLimit);
   if (initial?.diagnosticSummary) collector.merge(initial.diagnosticSummary);
@@ -187,7 +190,7 @@ export function collectOutputDiagnostics(plan: RenderPlan, format: OutputFormat,
   visitOutputCapabilities(plan, format, { push: entry => {
     assertOutputActive(options.signal);
     collector.push(entry);
-  } });
+  } }, range);
   const added = initialEntries ? collector.entries.filter(entry => !initialEntries.has(entry)) : collector.entries.slice(initialCount);
   added.forEach(entry => notifyOutputDiagnostic(entry, options));
   if (options.fidelity === "strict" && collector.total) throw new OutputFidelityError(collector.entries, options.diagnosticLimit === undefined ? undefined : collector.snapshot());

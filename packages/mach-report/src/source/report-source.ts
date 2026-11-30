@@ -37,6 +37,10 @@ export interface ReportFetchInput extends ReportTaskMonitoring {
   onWarning?: (message: string) => void;
   /** Index scopes diagnostics when reports share datasets or a report ID is repeated. */
   onQueryResult?: (reportId: string, result: ReportQueryResult, reportIndex?: number) => void;
+  /** Effective parameters after resolving template defaults, keyed by occurrence. */
+  onQueryParams?: (reportIndex: number, params: Readonly<Record<string, string>>) => void;
+  /** Replay accepted parameters per occurrence, including reports that share an ID. */
+  reportParams?: readonly (Readonly<Record<string, string>> | undefined)[];
 }
 
 /** 保持 Promise<RenderPlan> 契约；元数据为可选，旧业务 fetcher 无需改造。 */
@@ -270,8 +274,11 @@ function appendTablePages(pages: RenderPlan["pages"], plan: RenderPlan, reportIn
   });
 }
 
-/** Editing reuses the exact templates, limits and namespace order of the completed query. */
-async function reflowSource(parts: readonly ReportEditSessionPart[], definitions: readonly ReportDefinition[], reportIds: readonly string[], limits: SourcePaginationLimits, cached: ReturnType<typeof createReflowPartCache>, signal?: AbortSignal): Promise<RenderPlan> {
+type ReflowResult = Pick<PaginateResult, "plan" | "chartComponents">;
+interface ReflowPart { index: number; part: ReportEditSessionPart; pagination: PaginateOptions }
+
+/** Both receipt reflow paths use the completed query's limits and report namespaces. */
+function* reflowSourceParts(parts: readonly ReportEditSessionPart[], definitions: readonly ReportDefinition[], reportIds: readonly string[], limits: SourcePaginationLimits, signal?: AbortSignal): Generator<ReflowPart, RenderPlan, ReflowResult> {
   const pages: RenderPlan["pages"] = [];
   const budget = createSourcePaginationBudget(limits);
   for (const [index, part] of parts.entries()) {
@@ -279,7 +286,7 @@ async function reflowSource(parts: readonly ReportEditSessionPart[], definitions
     try {
       const pagination = sourcePagination(definitions[index]?.pagination, budget, part.template, part.datasets, signal);
       checkAbort(pagination.signal);
-      const result = await cached(index, part, pagination, () => reflowReportTemplateResult(part.template, part.datasets, pagination));
+      const result = yield { index, part, pagination };
       accountSourcePagination(budget, result);
       appendTablePages(pages, result.plan, index, reportIds[index]!, part.sourceScope);
     } catch (error) { throw sourcePaginationError(error, budget); }
@@ -288,6 +295,32 @@ async function reflowSource(parts: readonly ReportEditSessionPart[], definitions
   const validation = validateRenderPlan(plan);
   if (!validation.ok) throw new ReportSourceError("validate", `重算渲染计划校验失败：${validation.errors[0]?.message}`);
   return plan;
+}
+
+async function reflowSource(parts: readonly ReportEditSessionPart[], definitions: readonly ReportDefinition[], reportIds: readonly string[], limits: SourcePaginationLimits, cached: ReturnType<typeof createReflowPartCache>, signal?: AbortSignal): Promise<RenderPlan> {
+  const work = reflowSourceParts(parts, definitions, reportIds, limits, signal);
+  let step = work.next();
+  while (!step.done) {
+    const { index, part, pagination } = step.value;
+    try {
+      const result = await cached(index, part, pagination, () => reflowReportTemplateResult(part.template, part.datasets, pagination));
+      step = work.next(result);
+    } catch (error) { step = work.throw(error); }
+  }
+  return step.value;
+}
+
+function reflowSourceSync(parts: readonly ReportEditSessionPart[], definitions: readonly ReportDefinition[], reportIds: readonly string[], limits: SourcePaginationLimits, signal?: AbortSignal): RenderPlan {
+  const work = reflowSourceParts(parts, definitions, reportIds, limits, signal);
+  let step = work.next();
+  while (!step.done) {
+    const { part, pagination } = step.value;
+    try {
+      const result = paginateTemplate(part.template, part.datasets, { ...pagination, knownTotalPages: undefined });
+      step = work.next(result);
+    } catch (error) { step = work.throw(error); }
+  }
+  return step.value;
 }
 
 /**
@@ -308,12 +341,16 @@ export function createReportSource(
     return definition;
   }
 
-  const source: ReportFetcher = async ({ reportIds, params, signal, onWarning, onQueryResult, ...monitoring }) => {
+  const source: ReportFetcher = async ({ reportIds, params, reportParams, signal, onWarning, onQueryResult, onQueryParams, ...monitoring }) => {
     checkAbort(signal);
     const reporter = createReportTaskReporter({ ...monitoring, signal });
     // 请求发起时锁定 IDs 与参数，异步加载期间宿主的响应式对象变化不改变本次报表口径。
     const requestedIds = [...reportIds];
     const requestedParams = { ...params };
+    const replayedParams = reportParams && requestedIds.map((_, index) => {
+      const value = reportParams[index];
+      return value && { ...value };
+    });
     if (requestedIds.length === 0) throw new ReportSourceError("config", "缺少报表 ID");
     // 先检查所有 ID，避免到中途才发现未注册而发出不必要的业务请求。
     const definitions = requestedIds.map(id => {
@@ -321,7 +358,7 @@ export function createReportSource(
       return { ...definition, pagination: { ...definition.pagination } };
     });
     // 所有静态参数先校验；后一个报表参数非法时，也不会发出前一个数据请求。
-    const declaredParams = reporter.runSync("validate", () => definitions.map((definition) => assertReportParams(
+    const declaredParams = reporter.runSync("validate", () => definitions.map(definition => assertReportParams(
       definition.params ?? (typeof definition.template === "function" ? [] : definition.template.params) ?? [], requestedParams
     )));
     const pages: RenderPlan["pages"] = [];
@@ -335,7 +372,8 @@ export function createReportSource(
       const template = typeof definition.template === "function"
         ? await reporter.run("query", () => loadTemplate(definition.template as ReportTemplateLoader, context, warnings), reportId)
         : definition.template;
-      context.params = reporter.runSync("validate", () => assertReportParams(definition.params ?? template.params ?? [], context.params), reportId);
+      context.params = reporter.runSync("validate", () => assertReportParams(definition.params ?? template.params ?? [], replayedParams?.[index] ?? context.params), reportId);
+      if (onQueryParams) onQueryParams(index, Object.freeze({ ...context.params }));
       const data = await reporter.run("query", () => loadDatasets(definition, context, reportId, (id, result) => onQueryResult?.(id, result, index)), reportId);
       const sourceScope = reportSourceScope(index, reportId, definition.sourceScope);
       const preparation = reporter.runMaybeAsync("validate", () => {
@@ -364,7 +402,14 @@ export function createReportSource(
     const reflowDefinitions = definitions.map((definition) => ({ ...definition, pagination: { ...definition.pagination } }));
     const reflowLimits = { maxPages: options.maxPages, maxCells: options.maxCells, maxChartComponents: options.maxChartComponents };
     const cached = createReflowPartCache();
-    try { registerOwnedReportEditSession(plan, { parts: editParts, validationFormulas: reflowDefinitions.map(definition => definition.pagination?.formula), rebuild: (parts, editSignal) => reflowSource(parts, reflowDefinitions, requestedIds, reflowLimits, cached, editSignal) }, reflowDefinitions.map(definition => definition.pagination)); }
+    try {
+      registerOwnedReportEditSession(plan, {
+        parts: editParts,
+        validationFormulas: reflowDefinitions.map(definition => definition.pagination?.formula),
+        rebuild: (parts, editSignal) => reflowSource(parts, reflowDefinitions, requestedIds, reflowLimits, cached, editSignal),
+        rebuildSync: (parts, editSignal) => reflowSourceSync(parts, reflowDefinitions, requestedIds, reflowLimits, editSignal)
+      }, reflowDefinitions.map(definition => definition.pagination));
+    }
     catch { warnings.push("来源数据无法建立本地重算口径；当前预览仅支持计划内编辑，请使用可序列化模板数据启用规则重算"); }
     const warn = onWarning ?? options.onWarning ?? ((message: string) => console.warn("[mach-report]", message));
     for (const message of warnings) {
