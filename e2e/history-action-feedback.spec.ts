@@ -33,7 +33,8 @@ for (const width of [1920, 1440, 1024]) {
       expect(detailBox!.width).toBeLessThanOrEqual(70);
       expect(await details.evaluate(element => getComputedStyle(element).textOverflow)).toBe("ellipsis");
       await expect(details).toHaveCSS("opacity", "1");
-      expect(await details.evaluate(element => getComputedStyle(element).color)).toBe(await undo.evaluate(element => getComputedStyle(element).color));
+      const [detailColor, buttonColor] = await details.evaluate(element => [getComputedStyle(element).color, getComputedStyle(element.parentElement!).color]);
+      expect(detailColor).toBe(buttonColor);
     } else await expect(details).toBeHidden();
     await page.screenshot({ path: info.outputPath("history-actions.png"), animations: "disabled", fullPage: true });
     expect(errors).toEqual([]);

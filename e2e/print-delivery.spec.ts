@@ -39,7 +39,8 @@ test("print waits for the actual iframe font and decoded image before handing of
   await fontRoute.fulfill({ contentType: "font/otf", body: await readFile(new URL("../examples/minimal/public/fonts/mach-report-demo.otf", import.meta.url)) });
   await expect.poll(() => !!imageRoute).toBe(true);
   expect(await page.evaluate(() => window.printDelivery.printed)).toBe(0);
-  await imageRoute.fulfill({ contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64") });
+  // 1×1 RGBA PNG with valid chunk CRCs and a valid zlib checksum.
+  await imageRoute.fulfill({ contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64") });
   await expect.poll(() => page.evaluate(() => window.printDelivery.done)).toBe(true);
   const result = await page.evaluate(() => window.printDelivery);
   expect(result).toMatchObject({ printed: 1, done: true, error: "", fontReady: true, imageReady: true });
