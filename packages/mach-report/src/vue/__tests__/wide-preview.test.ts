@@ -38,7 +38,7 @@ async function mountWide() {
 }
 
 describe("宽表预览", () => {
-  it("合并尺寸观察回调，在下一帧更新布局并在卸载时取消", async () => {
+  it.each(["raw", "fit"])("合并 %s 模式的尺寸观察回调，在下一帧更新布局并在卸载时取消", async (mode) => {
     const observers: Array<{ notify(): void; observed?: Element; disconnect: ReturnType<typeof vi.fn> }> = [];
     vi.stubGlobal("ResizeObserver", class {
       observed?: Element;
@@ -50,24 +50,43 @@ describe("宽表预览", () => {
     const request = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(() => ++frame);
     const cancel = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
     const wrapper = await mountWide();
-    const viewport = observers.find(observer => observer.observed === wrapper.find(".mrp-body").element);
+    const body = wrapper.find(".mrp-body").element;
+    const viewport = observers.find(observer => observer.observed === body);
     expect(viewport).toBeDefined();
     const notify = () => viewport!.notify();
+    let width = 1440;
+    const readWidth = vi.fn(() => width);
+    Object.defineProperty(body, "clientWidth", { get: readWidth });
+    if (mode === "fit") {
+      await wrapper.findAll("button").find(button => button.text() === "适宽")!.trigger("click");
+      request.mock.lastCall![0](0);
+      await flushPromises();
+      readWidth.mockClear();
+    }
     const readHeight = vi.fn(() => 400);
-    Object.defineProperty(wrapper.find(".mrp-body").element, "clientHeight", { get: readHeight });
+    Object.defineProperty(body, "clientHeight", { get: readHeight });
+    const frameCount = mode === "fit" ? 2 : 1;
     const before = request.mock.calls.length;
     notify(); notify();
-    expect(request.mock.calls.length).toBe(before + 1);
+    expect(request.mock.calls.length).toBe(before + frameCount);
     expect(readHeight).not.toHaveBeenCalled();
-    request.mock.calls[before]![0](0);
+    expect(readWidth).not.toHaveBeenCalled();
+    width = 1000;
+    for (const [callback] of request.mock.calls.slice(before)) callback(0);
     await flushPromises();
     expect(readHeight).toHaveBeenCalled();
+    if (mode === "fit") {
+      expect(readWidth.mock.invocationCallOrder[0]).toBeLessThan(readHeight.mock.invocationCallOrder[0]!);
+      const transform = wrapper.find(".mrp-scale-inner").attributes("style")!;
+      const scale = Number(transform.match(/scale\(([^)]+)\)/)![1]);
+      expect(scale).toBeCloseTo(952 / (2500 * 96 / 25.4));
+    }
     const next = request.mock.calls.length;
     notify(); notify();
-    expect(request.mock.calls.length).toBe(next + 1);
-    const pendingId = request.mock.results[next]!.value;
+    expect(request.mock.calls.length).toBe(next + frameCount);
+    const pendingIds = request.mock.results.slice(next).map(result => result.value);
     wrapper.unmount(); wrappers.pop();
-    expect(cancel).toHaveBeenCalledWith(pendingId);
+    for (const id of pendingIds) expect(cancel).toHaveBeenCalledWith(id);
     for (const observer of observers) expect(observer.disconnect).toHaveBeenCalledOnce();
     const count = request.mock.calls.length;
     for (const observer of observers) observer.notify();

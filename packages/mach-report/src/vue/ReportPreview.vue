@@ -742,11 +742,12 @@ function onResize(): void {
   pageRendering.refreshViewport();
   frozenPanes.refresh();
   thumbs.schedule();
-  if (zoomMode.value === "fit") applyFitZoom();
   revealSearchMatch(true);
 }
 function scheduleResize(): void {
   if (destroyed || viewportResizeFrame) return;
+  // Fit before updating the rendered window so a measured resize needs only one frame.
+  if (zoomMode.value === "fit") applyFitZoom();
   viewportResizeFrame = requestAnimationFrame(() => { viewportResizeFrame = 0; if (!destroyed) onResize(); });
 }
 
