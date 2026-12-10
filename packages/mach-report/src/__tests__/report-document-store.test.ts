@@ -10,10 +10,18 @@ import { RENDER_PLAN_SCHEMA_VERSION, type PlanPage } from "../schema/render-plan
 
 const page = (value = "hello"): PlanPage => ({ pageWidthMm: 210, pageHeightMm: 297, components: [{ kind: "text", leftMm: 5, topMm: 5, widthMm: 20, heightMm: 10, text: value }] });
 const identity = { scope: "tenant-a", id: "report", version: "query-1", plan: { schemaVersion: RENDER_PLAN_SCHEMA_VERSION } };
+const cancelled = { code: "cancelled", message: "报表文档生成已取消" } as const;
+const generationFailed = { code: "generation", message: "报表文档生成失败" } as const;
 const folderFor = (directory: string, id: string) => path.join(directory, createHash("sha256").update(JSON.stringify([identity.scope, id])).digest("hex"));
 const folders: string[] = [];
 afterEach(async () => { for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true }); });
 async function temporary(): Promise<string> { const folder = await mkdtemp(path.join(tmpdir(), "mach-document-")); folders.push(folder); return folder; }
+async function onePageFailureCapacity(): Promise<number> {
+  const store = createMemoryReportDocumentStore();
+  await store.create(identity);
+  await store.append(identity.scope, identity.id, identity.version, 0, page("kept"));
+  return (await store.fail(identity.scope, identity.id, identity.version, 1, cancelled)).bytes;
+}
 async function checkStore(store: ReportDocumentStore): Promise<void> {
   const manifest = await store.create(identity);
   const input = page("original"), writing = store.append(identity.scope, identity.id, identity.version, manifest.revision, input);
@@ -97,6 +105,85 @@ describe("bounded progressive report documents", () => {
     await expect(small.append(identity.scope, identity.id, identity.version, 0, page("x".repeat(300)))).rejects.toMatchObject({ code: "capacity" });
     expect((await small.read(identity.scope, identity.id))?.pageCount).toBe(0);
     expect(() => createMemoryReportDocumentStore({ maxPageBytes: 10 }).append(identity.scope, identity.id, identity.version, 0, page())).toThrow(/预算/);
+  });
+  it("reserves the terminal manifest before creating a document", async () => {
+    const reference = createMemoryReportDocumentStore(), building = await reference.create(identity);
+    const failure = await reference.fail(identity.scope, identity.id, identity.version, building.revision, cancelled);
+    for (const options of [{ maxBytes: failure.bytes - 1 }, { maxManifestBytes: failure.bytes - 1 }]) {
+      const store = createMemoryReportDocumentStore(options);
+      await expect(store.create(identity)).rejects.toMatchObject({ code: "capacity" });
+      expect(await store.read(identity.scope, identity.id)).toBeUndefined();
+    }
+  });
+  it("holds capacity across active documents and releases the reserve on completion", async () => {
+    const second = { ...identity, id: "second" };
+    const reference = createMemoryReportDocumentStore();
+    await reference.create(identity);
+    const completed = await reference.complete(identity.scope, identity.id, identity.version, 0);
+    await reference.create(second);
+    const failed = await reference.fail(second.scope, second.id, second.version, 0, cancelled);
+
+    const store = createMemoryReportDocumentStore({ maxBytes: completed.bytes + failed.bytes });
+    await store.create(identity);
+    await expect(store.create(second)).rejects.toMatchObject({ code: "capacity" });
+    await store.complete(identity.scope, identity.id, identity.version, 0);
+    await store.create(second);
+    await expect(store.fail(second.scope, second.id, second.version, 0, cancelled)).resolves.toEqual(failed);
+  });
+  it.each(["append", "metadata", "cancellation"])("retains the committed page and terminalizes at the exact byte limit after %s", async reason => {
+    const maxBytes = await onePageFailureCapacity();
+    const store = createMemoryReportDocumentStore({ maxBytes }), controller = new AbortController();
+    async function* pages() {
+      yield page("kept");
+      if (reason === "append") yield page("over budget");
+      if (reason === "cancellation") controller.abort();
+    }
+    const metadata = reason === "metadata"
+      ? { stats: { rows: 1, pages: 1, cells: 1, durationMs: 1 }, diagnostics: [], revisions: {} }
+      : undefined;
+    const pending = writeReportDocument(store, { ...identity, pages: pages(), signal: controller.signal, metadata });
+    if (reason === "cancellation") await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    else await expect(pending).rejects.toMatchObject({ code: "capacity" });
+    const window = await readReportDocumentPages(store, identity);
+    expect(window.manifest).toMatchObject({
+      state: "failed", revision: 2, pageCount: 1, failure: reason === "cancellation" ? cancelled : generationFailed
+    });
+    expect(window.manifest.bytes).toBeLessThanOrEqual(maxBytes);
+    expect(window.pages).toEqual([page("kept")]);
+  });
+  it("reconstructs the reservation after a disk restart and permits a bounded custom failure", async () => {
+    const maxBytes = await onePageFailureCapacity(), directory = await temporary();
+    const store = await openFileReportDocumentStore({ directory, maxBytes });
+    try {
+      await store.create(identity);
+      await store.append(identity.scope, identity.id, identity.version, 0, page("kept"));
+    } finally { await store.close(); }
+    const reopened = await openFileReportDocumentStore({ directory, maxBytes });
+    try {
+      const longFailure = { code: "generation", message: "x".repeat(1024) } as const;
+      await expect(reopened.fail(identity.scope, identity.id, identity.version, 1, longFailure)).rejects.toMatchObject({ code: "capacity" });
+      await expect(reopened.append(identity.scope, identity.id, identity.version, 1, page())).rejects.toMatchObject({ code: "capacity" });
+      await expect(reopened.fail(identity.scope, identity.id, identity.version, 1, { code: "generation", message: "custom" })).resolves.toMatchObject({
+        state: "failed", revision: 2, failure: { code: "generation", message: "custom" }
+      });
+      expect(await reopened.readPage(identity.scope, identity.id, identity.version, 0)).toEqual(page("kept"));
+    } finally { await reopened.close(); }
+  });
+  it("reads and completes an existing disk manifest even when its old budget contains no failure reserve", async () => {
+    const maxBytes = await onePageFailureCapacity() - 1, directory = await temporary();
+    const store = await openFileReportDocumentStore({ directory });
+    try {
+      await store.create(identity);
+      await store.append(identity.scope, identity.id, identity.version, 0, page("kept"));
+    } finally { await store.close(); }
+    const reopened = await openFileReportDocumentStore({ directory, maxBytes });
+    try {
+      expect(await reopened.read(identity.scope, identity.id)).toMatchObject({ state: "building", pageCount: 1 });
+      expect(await reopened.readPage(identity.scope, identity.id, identity.version, 0)).toEqual(page("kept"));
+      await expect(reopened.append(identity.scope, identity.id, identity.version, 1, page())).rejects.toMatchObject({ code: "capacity" });
+      await expect(reopened.complete(identity.scope, identity.id, identity.version, 1)).resolves.toMatchObject({ state: "complete", revision: 2 });
+      await expect(reopened.remove(identity.scope, identity.id, identity.version)).resolves.toBe(true);
+    } finally { await reopened.close(); }
   });
   it("consumes page iterators progressively and cancels without completing partial documents", async () => {
     const store = createMemoryReportDocumentStore(), controller = new AbortController();

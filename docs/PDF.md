@@ -92,7 +92,7 @@ const result = await renderPlanToPdf(plan, {
 
 `customFontFaces` 支持 `regular / bold / italic / boldItalic`。缺少的字面回退 regular 并返回保真告警，不合成粗斜字体；旧 `customFontBytes` 保持兼容。相同字节对象的解析采用弱引用缓存，同一 PDF 内重复字面不重复嵌入；传入后不要修改字节内容。字体度量器可选 `fontFamily` 作为匹配保护，其他字体族走指定 `fallback`；多字体报表仍需按实际字体配置和验收。
 
-PDF 与 Canvas 已应用 `letterSpacing`，按 Unicode 码点之间的间隔计算，末字后不附加字距。复杂脚本、组合字符、浏览器字体回退仍可能受实际字体排版影响；共享字库和测量器可减少折行差异，不能保证任意字体环境下像素一致。
+PDF 与 Canvas 已应用 `letterSpacing`，末字后不附加字距。自定义 PDF 字体对带字距的文本先进行整段字形排版，再给有实际进宽的字形之间加字距。连字和组合字符保留字体确定的字形与定位，PDF 记录原始文本供支持 ActualText 的阅读器复制和提取。零字距的常规文本在单行绘制内复用字形排版结果，供编码校验、测量和实际绘制使用。`createFontBytesMeasurer` 使用相同的字距规则，浏览器 Canvas 仍遵循浏览器的字体排版和回退规则。
 
 ## 可选图片、二维码与图表适配器
 
@@ -125,6 +125,8 @@ PDF / XLSX 为独立按需入口；只读状态、HEAD 诊断和普通预览不�
 ## 有界字体缓存与下载
 
 固定字体无需增加配置：内存与 IndexedDB 默认均采用最近使用淘汰，最多 8 个字体、总计 64MiB；单次字体下载最多 24MiB。IndexedDB 不可用时自动使用内存缓存。旧持久缓存读取兼容，后续写入按同一预算清理。
+
+字体通过校验后即可供导出和内存命中使用，不等待 IndexedDB 写入完成。后台持久写保留私有字节快照，防止调用方修改或转移已返回的缓冲影响落盘；挂起写入独立沿用现有数量与总字节预算，满额时跳过这次可选持久缓存，字体仍可正常使用。无 IndexedDB 的 Node 路径不额外复制。显式清理会等待已开始的写入再删除，保留失效与清空操作的代际屏障，不让旧写回填已清理的缓存。持久读取仍在缓存查询路径中；此优化不承诺任意存储或网络均无等待。
 
 ```ts
 import { configureFontCache, getFontCacheStats, clearFontCache, loadFontWithCache } from '@agile-team/mach-report/pdf';

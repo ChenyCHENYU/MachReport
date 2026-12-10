@@ -45,13 +45,17 @@ function pruneFonts(store: IDBObjectStore, entries: CachedFontEntry[], key: stri
     if (entry.key === key) store.put({ bytes: value, accessedAt: entry.accessedAt }, key);
   }
 }
-export function writePersistentFont(key: string, bytes: Uint8Array): Promise<void> {
+export async function writePersistentFont(key: string, bytes: Uint8Array): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  // The loader may return immediately; retain private bytes before asynchronous
+  // open/cursor work so caller mutation or transfer cannot alter persistence.
+  const owned = bytes.slice();
   return withDatabase(undefined, (db) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite"), store = tx.objectStore(STORE), cursor = store.openCursor();
     const entries: CachedFontEntry[] = [];
     cursor.onsuccess = () => {
       const row = cursor.result;
-      if (!row) { pruneFonts(store, entries, key, bytes); return; }
+      if (!row) { pruneFonts(store, entries, key, owned); return; }
       const item = cachedValue(row.value); if (item) entries.push({ key: row.key, bytes: item.bytes.byteLength, accessedAt: item.accessedAt }); else row.delete();
       row.continue();
     };

@@ -1,6 +1,45 @@
 import { expect, test } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+
+const defaultExporterModule = `/@fs${fileURLToPath(new URL("../packages/mach-report/src/vue/pdf-exporter.ts", import.meta.url))}`;
+type FontPersistencePage = Window & { fontPersistenceProbe: { held: boolean; result?: string; release?(): void } };
 
 test.describe("PDF 前端直出", () => {
+  test("冷字体的 IndexedDB 持久写回执仍被延迟时，PDF 可以先完成", async ({ page }) => {
+    await page.goto("http://localhost:8610");
+    await page.evaluate(async (module) => {
+      const { createDefaultPdfExporter } = await import(module);
+      const host = window as unknown as FontPersistencePage;
+      const state = host.fontPersistenceProbe = { held: false } as FontPersistencePage["fontPersistenceProbe"];
+      const fontWrites = new WeakSet<IDBTransaction>();
+      const openCursor = IDBObjectStore.prototype.openCursor;
+      IDBObjectStore.prototype.openCursor = function(...args: Parameters<IDBObjectStore["openCursor"]>) {
+        if (this.name === "fonts" && this.transaction.db.name === "mach-report-fonts") fontWrites.add(this.transaction);
+        return openCursor.apply(this, args);
+      };
+      const complete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete")!;
+      Object.defineProperty(IDBTransaction.prototype, "oncomplete", { ...complete, set(listener) {
+        complete.set!.call(this, !fontWrites.has(this) || !listener ? listener : (event: Event) => {
+          state.held = true;
+          state.release = () => { state.held = false; listener.call(this, event); };
+        });
+      } });
+      const exporter = createDefaultPdfExporter({ fontUrl: "/fonts/mach-report-demo.otf?cache-path-check=1" });
+      const plan = { schemaVersion: "font-persistence-test", pages: [{ pageWidthMm: 80, pageHeightMm: 40, components: [{
+        kind: "text", leftMm: 4, topMm: 4, widthMm: 72, heightMm: 20, text: "S316LS", style: { fontSize: 12, letterSpacing: 1 }
+      }] }] };
+      void exporter(plan, () => undefined).then(
+        (bytes: Uint8Array) => { state.result = new TextDecoder().decode(bytes.subarray(0, 5)); },
+        (error: unknown) => { state.result = String(error); }
+      );
+    }, defaultExporterModule);
+    try {
+      await expect.poll(() => page.evaluate(() => (window as unknown as FontPersistencePage).fontPersistenceProbe.held)).toBe(true);
+      await expect.poll(() => page.evaluate(() => (window as unknown as FontPersistencePage).fontPersistenceProbe.result)).toBe("%PDF-");
+      expect(await page.evaluate(() => (window as unknown as FontPersistencePage).fontPersistenceProbe.held)).toBe(true);
+    } finally { await page.evaluate(() => (window as unknown as FontPersistencePage).fontPersistenceProbe.release?.()); }
+  });
+
   test("点击导出 PDF 触发下载且为合法 PDF", async ({ page }) => {
     await page.goto("http://localhost:8610");
     await expect(page.getByText("产品出库单")).toBeVisible({ timeout: 10000 });

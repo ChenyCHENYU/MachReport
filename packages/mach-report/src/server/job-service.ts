@@ -4,6 +4,7 @@ import {
   cloneJob,
   checkJobIdentity,
   ReportJobError,
+  runnableJob,
   serializeJobJson,
   type ReportJobJson,
   type ReportJobRecord,
@@ -119,25 +120,27 @@ async function claim(
   options: ReportJobServiceOptions,
   workerId: string,
   leaseMs: number,
-  now: number,
+  now: () => number,
 ): Promise<ReportJobRecord | undefined> {
   if (!workerId.trim() || workerId.length > 128)
     throw new ReportJobError("input", "workerId应为1–128位标识");
-  for (const candidate of await options.store.candidates(now, 100)) {
+  for (const candidate of await options.store.candidates(now(), 100)) {
+    const claimedAt = now();
+    if (!runnableJob(candidate, claimedAt)) continue;
     const next: ReportJobRecord = candidate.cancelRequested
       ? {
           ...candidate,
           revision: candidate.revision + 1,
           status: "cancelled",
-          updatedAt: now,
+          updatedAt: claimedAt,
         }
       : {
           ...candidate,
           revision: candidate.revision + 1,
           status: "running",
           attempt: candidate.attempt + 1,
-          updatedAt: now,
-          lease: { owner: workerId, expiresAt: now + leaseMs },
+          updatedAt: claimedAt,
+          lease: { owner: workerId, expiresAt: claimedAt + leaseMs },
         };
     if (next.status === "cancelled") delete next.lease;
     if (
@@ -165,6 +168,11 @@ function owned(
   );
 }
 
+function assertActiveClaim(record: ReportJobRecord, owner: string, now: number, attempt: number): void {
+  if (!owned(record, owner, now, attempt))
+    throw new ReportJobError("lease", "任务租约已失效，未启动处理器");
+}
+
 async function executeJob(
   options: ReportJobServiceOptions,
   settings: ReturnType<typeof jobOptions>,
@@ -173,6 +181,15 @@ async function executeJob(
 ): Promise<ReportJobRecord> {
   const { scope, id } = claimed,
     owner = claimed.lease!.owner;
+  const startedAt = settings.now();
+  assertActiveClaim(claimed, owner, startedAt, claimed.attempt);
+  // A slow claim acknowledgment can already span a first heartbeat.
+  const heartbeatDue = startedAt - claimed.updatedAt >= settings.heartbeatMs;
+  if (heartbeatDue) {
+    const latest = await required(options.store, scope, id);
+    assertActiveClaim(latest, owner, settings.now(), claimed.attempt);
+    if (latest.cancelRequested) controller.abort(new ReportJobError("closed", "任务已请求取消"));
+  }
   let heartbeatFailure: unknown;
   const heartbeat = createReportJobHeartbeat(
     async (progress) => {
@@ -220,7 +237,10 @@ async function executeJob(
       : undefined;
     if (!handler) throw new ReportJobError("input", "报表任务处理器未注册");
     if (!controller.signal.aborted) {
-      const value = await handler(cloneJob(claimed.request.payload), {
+      const payload = cloneJob(claimed.request.payload);
+      assertActiveClaim(claimed, owner, settings.now(), claimed.attempt);
+      if (heartbeatDue) heartbeat.pulse();
+      const value = await handler(payload, {
         scope,
         taskId: id,
         attempt: claimed.attempt,
@@ -395,7 +415,7 @@ export function createReportJobService(
           options,
           workerId,
           settings.leaseMs,
-          settings.now(),
+          settings.now,
         );
         return record?.status === "running"
           ? await executeJob(options, settings, record, controller)

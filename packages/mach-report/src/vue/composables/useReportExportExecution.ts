@@ -4,6 +4,7 @@ import { snapshotPdfFonts, capturePreparedHandoff, snapshotXlsxOptions } from ".
 import { throwIfAborted } from "../../server/control";
 import type { ReportAutoExporter, ReportExportDecision, ReportExportExecutionOptions, ReportLocalExport } from "../../worker/auto-types";
 import type { ReportRuntimePreparedExportInput } from "../../server/types";
+import { rethrowOutputModuleLoadFailure } from "./output-failure";
 
 type ExportFactory = typeof import("../../worker/auto").createAutoReportExporter;
 let loadedFactory: ExportFactory | undefined;
@@ -30,7 +31,7 @@ export function useReportExportExecution(options: () => ReportExportExecutionOpt
       const unlink = forwardOutputAbort(input.signal, task.abort); tasks.add(task);
       try {
         const request = { ...(loadedFactory ? input : snapshotDuringImport(input, config)), signal: task.abort.signal };
-        const factory = loadedFactory ?? await waitForOutput<ExportFactory>(import("../../worker/auto").then(module => { const factory = module.createAutoReportExporter; loadedFactory = factory; return factory; }), task.abort.signal);
+        const factory = loadedFactory ?? await waitForOutput<ExportFactory>(import("../../worker/auto").catch(rethrowOutputModuleLoadFailure).then(module => { const factory = module.createAutoReportExporter; loadedFactory = factory; return factory; }), task.abort.signal);
         throwIfAborted(task.abort.signal);
         task.exporter = factory({ ...config, onDecision: next => {
           if (current !== sequence || closed) return;

@@ -12,7 +12,7 @@ export async function invalidateFontCache(url: string): Promise<void> {
   const previous = invalidations.get(url);
   const task = (async () => { await clearing; await previous; await cacheWrites.get(url); await removePersistentFont(url); })();
   invalidations.set(url, task);
-  try { await task; } finally { if (invalidations.get(url) === task) invalidations.delete(url); }
+  try { await task; } finally { if (invalidations.get(url) === task) invalidations.delete(url); releaseGenerations(); }
 }
 export async function clearFontCache(): Promise<void> {
   epoch++; clearMemoryFonts(); inFlight.clear(); cacheVersions.clear();
@@ -22,6 +22,7 @@ export async function clearFontCache(): Promise<void> {
 }
 const cacheVersions = new Map<string, number>();
 const cacheWrites = new Map<string, Promise<void>>();
+let pendingWriteBytes = 0;
 interface FontData {
   bytes: Uint8Array;
   fromCache: boolean;
@@ -29,7 +30,7 @@ interface FontData {
 /** 并发去重：同一 URL 的并行加载共享同一个 Promise，避免大字体重复拉取 */
 const inFlight = new Map<string, Promise<FontData>>();
 const pendingLoads = new Set<Promise<FontData>>();
-function releaseGenerations(): void { if (!activeLoads && !pendingLoads.size) cacheVersions.clear(); }
+function releaseGenerations(): void { if (!activeLoads && !pendingLoads.size && !cacheWrites.size && !invalidations.size) cacheVersions.clear(); }
 const fontValidations = new WeakMap<Uint8Array, Promise<void>>();
 
 export interface FontLoadOptions {
@@ -158,15 +159,23 @@ function sharedFontLoad(url: string): Promise<FontData> {
   return task;
 }
 
-async function storeFontBytes(url: string, bytes: Uint8Array, cacheVersion: number, loadEpoch: number): Promise<void> {
+function storeFontBytes(url: string, bytes: Uint8Array, cacheVersion: number, loadEpoch: number): void {
   if ((cacheVersions.get(url) ?? 0) !== cacheVersion || epoch !== loadEpoch) return;
   putMemoryFont(url, bytes);
-  const pending = cacheWrites.get(url); if (pending) { await pending; return; }
-  // 等待写入结束，后续失效操作不会被尚未完成的写入覆盖。
-  const writing = writePersistentFont(url, bytes);
+  if (cacheWrites.has(url)) return;
+  const limits = getFontCacheStats(), size = bytes.byteLength;
+  // Slow optional storage must not retain unbounded private font snapshots.
+  if (cacheWrites.size >= limits.maxFonts || size > limits.maxFontBytes || pendingWriteBytes + size > limits.maxBytes) return;
+  // Persistence is best-effort and does not delay a validated font. Invalidation
+  // still awaits this tracked write before removing a prior cache generation.
+  const writing = writePersistentFont(url, bytes).catch(() => undefined);
   cacheWrites.set(url, writing);
-  await writing;
-  if (cacheWrites.get(url) === writing) cacheWrites.delete(url);
+  pendingWriteBytes += size;
+  void writing.then(() => {
+    if (cacheWrites.get(url) === writing) cacheWrites.delete(url);
+    pendingWriteBytes -= size;
+    releaseGenerations();
+  });
 }
 
 function abortReason(signal: AbortSignal): unknown { return signal.reason ?? new DOMException("字体加载已取消", "AbortError"); }
@@ -206,7 +215,7 @@ export async function loadFontWithCache(url: string, options: FontLoadOptions = 
     const data = memo ? { bytes: memo, fromCache: true } : await waitForFont(task!, options.signal);
     const bytes = options.strict ? await validateLoadedFont(url, data, options, cacheVersion, loadEpoch) : data.bytes;
     if (options.signal?.aborted) throw abortReason(options.signal);
-    if (!memo) await waitForFont(storeFontBytes(url, bytes, cacheVersion, loadEpoch), options.signal);
+    if (!memo) storeFontBytes(url, bytes, cacheVersion, loadEpoch);
     return bytes;
   } catch (cause) {
     if (options.signal?.aborted) throw abortReason(options.signal);

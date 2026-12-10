@@ -6,9 +6,10 @@ import { outputCheckpoint, createOutputScheduler, type OutputTaskOptions } from 
 import { PDFDocument, StandardFonts, rgb, pushGraphicsState, popGraphicsState, rectangle, clip, endPath, type PDFFont, type PDFImage, type PDFPage } from "pdf-lib";
 import { drawPdfRichText } from "./rich-text";
 import { createPdfFontEmbedding, type PdfFontEmbedding } from "./font-embedding";
+import { drawPositionedText, positionedTextWidth, type PositionedFontRun } from "./positioned-text";
 import type { ComponentStyle, PlanComponent, RenderPlan } from "../schema/render-plan";
 import { collectOutputDiagnostics, OutputFidelityError, type OutputDiagnostic } from "../output/capabilities";
-import { createImageMediaInspector, ImageMediaError, type ImageMediaOptions } from "../output/media";
+import { createImageMediaInspector, ImageMediaError, outputImageInspector, type ImageMediaOptions } from "../output/media";
 import { createDiagnosticCollector, createDiagnosticMessages, type DiagnosticSummary } from "../output/diagnostic-collector";
 import { notifyOutputDiagnostic } from "../output/diagnostic-notification";
 import { resolvePlanAssets, type AssetRenderOptions } from "../output/assets";
@@ -85,22 +86,30 @@ function colorOf(value: string | undefined, fallback: [number, number, number] =
 
 const fontCharacterSets = new WeakMap<PDFFont, ReadonlySet<number>>();
 
+function fontSupportsText(font: PDFFont, text: string): boolean {
+  let characterSet = fontCharacterSets.get(font);
+  if (!characterSet) {
+    characterSet = new Set(font.getCharacterSet());
+    fontCharacterSets.set(font, characterSet);
+  }
+  // Fontkit can encode unsupported Unicode as .notdef without throwing.
+  for (const character of text) if (!characterSet.has(character.codePointAt(0)!)) return false;
+  return true;
+}
+
 function encodeText(font: PDFFont, text: string): { encoded: string; supported: boolean } {
   try {
-    let characterSet = fontCharacterSets.get(font);
-    if (!characterSet) {
-      characterSet = new Set(font.getCharacterSet());
-      fontCharacterSets.set(font, characterSet);
-    }
-    // fontkit 可把缺失字符编码为 .notdef 而不抛错；必须显式检查 Unicode 码点。
-    for (const character of text) {
-      if (!characterSet.has(character.codePointAt(0)!)) return { encoded: "", supported: false };
-    }
+    if (!fontSupportsText(font, text)) return { encoded: "", supported: false };
     font.encodeText(text);
     return { encoded: text, supported: true };
   } catch {
     return { encoded: "", supported: false };
   }
+}
+
+function positionText(embedding: PdfFontEmbedding, font: PDFFont, text: string): PositionedFontRun | undefined {
+  try { return fontSupportsText(font, text) ? embedding.position(font, text) : undefined; }
+  catch { return undefined; }
 }
 
 interface PdfRenderer {
@@ -158,24 +167,46 @@ function checkTextStyle(renderer: PdfRenderer, style: ComponentStyle, location: 
   if (style.fontFamily && style.fontFamily.trim().toLowerCase() !== "helvetica" && !renderer.customFont) warnStyle(renderer, "font-family", "PDF 字体族需提供 customFontBytes；当前使用内置 Helvetica", location);
 }
 
+/** Standard PDF faces use glyph widths and adjacent-pair kerning. */
+function standardPrefixAdvance(font: PDFFont, size: number): (character: string) => number {
+  let advance = 0, previous = "", previousWidth = 0;
+  const scale = size / 1000;
+  return character => {
+    const width = font.widthOfTextAtSize(character, 1000);
+    // A pair adds the new glyph and the kerning of the preceding pair.
+    advance += previous ? font.widthOfTextAtSize(previous + character, 1000) - previousWidth : width;
+    previous = character;
+    previousWidth = width;
+    return (advance - width) * scale;
+  };
+}
+
 function drawTextLine(renderer: PdfRenderer, page: PDFPage, line: string, style: ComponentStyle, box: TextBox, baseline: number): void {
+  if (!line) return;
   const font = fontForStyle(renderer, style);
-  const { encoded, supported } = encodeText(font, line);
-  if (line && !supported) renderer.unsupportedTextCount++;
-  if (!encoded) return;
+  if (renderer.customFont && (style.letterSpacing ?? 0) === 0) {
+    renderer.embedding.reuseLineLayout(font, line, () => drawFontLine(renderer, page, font, line, style, box, baseline));
+  } else drawFontLine(renderer, page, font, line, style, box, baseline);
+}
+
+function drawFontLine(renderer: PdfRenderer, page: PDFPage, font: PDFFont, line: string, style: ComponentStyle, box: TextBox, baseline: number): void {
   const size = resolveFontSize(style).fontSizePt;
-  const characters = Array.from(encoded);
   const spacing = style.letterSpacing ?? 0;
-  const width = font.widthOfTextAtSize(encoded, size) + Math.max(0, characters.length - 1) * spacing;
+  const customSpaced = !!renderer.customFont && spacing !== 0;
+  const positioned = customSpaced ? positionText(renderer.embedding, font, line) : undefined;
+  const encoded = customSpaced ? (positioned ? line : "") : encodeText(font, line).encoded;
+  if (!encoded) { renderer.unsupportedTextCount++; return; }
+  const characters = spacing && !positioned ? Array.from(encoded) : [];
+  const width = positioned ? positionedTextWidth(positioned, size, spacing) : font.widthOfTextAtSize(encoded, size) + Math.max(0, characters.length - 1) * spacing;
   let x = box.x;
   if (style.align === "center") x += (box.width - width) / 2;
   else if (style.align === "right") x += box.width - width;
   const color = colorOf(style.color);
-  if (spacing) {
-    let prefix = "";
+  if (positioned) drawPositionedText(page, font, positioned, { text: encoded, x, y: baseline, size, spacing, color });
+  else if (spacing) {
+    const standardAdvance = standardPrefixAdvance(font, size);
     characters.forEach((character, index) => {
-      page.drawText(character, { x: x + font.widthOfTextAtSize(prefix, size) + index * spacing, y: baseline, size, font, color });
-      prefix += character;
+      page.drawText(character, { x: x + standardAdvance(character) + index * spacing, y: baseline, size, font, color });
     });
   } else page.drawText(encoded, { x, y: baseline, size, font, color });
   if (style.underline) {
@@ -228,7 +259,10 @@ function drawJustifiedLine(renderer: PdfRenderer, page: PDFPage, text: string, s
   // Validate the complete string before measuring; missing glyphs retain the normal diagnostic path.
   if (chunks.length < 2 || !encodeText(font, text).supported) { drawTextLine(renderer, page, text, style, box, baseline); return; }
   const spacing = style.letterSpacing ?? 0;
-  const widths = chunks.map(chunk => font.widthOfTextAtSize(chunk, size) + Array.from(chunk).length * spacing);
+  const widths = chunks.map(chunk => {
+    const positioned = renderer.customFont && spacing ? positionText(renderer.embedding, font, chunk) : undefined;
+    return positioned ? positionedTextWidth(positioned, size, spacing) + spacing : font.widthOfTextAtSize(chunk, size) + Array.from(chunk).length * spacing;
+  });
   const naturalWidth = widths.reduce((sum, width) => sum + width, 0) - spacing;
   const extra = Math.max(0, box.width - naturalWidth) / (chunks.length - 1);
   let x = box.x;
@@ -429,7 +463,7 @@ async function drawComponent(renderer: PdfRenderer, page: PDFPage, comp: PlanCom
   });
 }
 
-async function createRenderer(document: PDFDocument, options: PdfRenderOptions, onWarning: (message: string) => void): Promise<PdfRenderer> {
+async function createRenderer(document: PDFDocument, options: PdfRenderOptions, onWarning: (message: string) => void, inspectImage: PdfRenderer["inspectImage"]): Promise<PdfRenderer> {
   const embedding = createPdfFontEmbedding(document);
   const regularBytes = options.customFontFaces?.regular ?? options.customFontBytes;
   const fontCache = new Map<Uint8Array | ArrayBuffer, Promise<PDFFont>>();
@@ -451,7 +485,7 @@ async function createRenderer(document: PDFDocument, options: PdfRenderOptions, 
   return {
     graphics: createPdfGraphicsStyle(document), signal: options.signal, schedule: createOutputScheduler(options), document, fonts, customFont, customFontFaces: options.customFontFaces, embedding,
     measurer: options.measurer ?? heuristicMeasurer,
-    imageCache: new Map(), inspectImage: createImageMediaInspector(options), fidelityWarnings: createDiagnosticMessages(options.diagnosticLimit, onWarning), styleWarnings: new Set(), unsupportedTextCount: 0
+    imageCache: new Map(), inspectImage, fidelityWarnings: createDiagnosticMessages(options.diagnosticLimit, onWarning), styleWarnings: new Set(), unsupportedTextCount: 0
   };
 }
 
@@ -471,14 +505,17 @@ function pdfDiagnosticDetails(renderer: PdfRenderer, errors: ReturnType<typeof c
 }
 
 export async function renderPlanToPdf(plan: RenderPlan, options: PdfRenderOptions = {}): Promise<PdfRenderResult> {
-  const prepared = await resolvePlanAssets(plan, { ...options, format: "pdf" });
+  let inspectImage: ReturnType<typeof createImageMediaInspector> | undefined;
+  const getImageInspector = () => inspectImage ??= createImageMediaInspector(options);
+  const assetOptions = { ...options, format: "pdf" as const, [outputImageInspector]: getImageInspector };
+  const prepared = await resolvePlanAssets(plan, assetOptions);
   plan = prepared.plan;
   const diagnostics = collectOutputDiagnostics(plan, "pdf", options, prepared);
   const initialDiagnosticCount = diagnostics.entries.length;
   const initialEntries = options.diagnosticLimit === undefined ? undefined : new Set(diagnostics.entries);
   const pdfDoc = await PDFDocument.create();
   let activeWarnings: { collector: ReturnType<typeof createDiagnosticCollector<OutputDiagnostic>>; location: Omit<OutputDiagnostic, "code" | "message"> } | undefined;
-  const renderer = await createRenderer(pdfDoc, options, message => activeWarnings?.collector.push({ ...activeWarnings.location, code: "output-degraded", message }));
+  const renderer = await createRenderer(pdfDoc, options, message => activeWarnings?.collector.push({ ...activeWarnings.location, code: "output-degraded", message }), getImageInspector());
   const pageErrors = createDiagnosticMessages(options.diagnosticLimit);
   for (const [pageIndex, planPage] of plan.pages.entries()) {
     checkCancelled(options.signal);
@@ -508,7 +545,7 @@ export async function renderPlanToPdf(plan: RenderPlan, options: PdfRenderOption
       else diagnostics.merge(activeWarnings.collector.snapshot());
       activeWarnings = undefined;
     }
-    await outputCheckpoint(options, pageIndex + 1, plan.pages.length);
+    await outputCheckpoint(options, pageIndex + 1, plan.pages.length, renderer.schedule);
   }
   checkCancelled(options.signal);
   const added = initialEntries ? diagnostics.entries.filter(entry => !initialEntries.has(entry)) : diagnostics.entries.slice(initialDiagnosticCount);

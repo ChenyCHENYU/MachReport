@@ -62,6 +62,13 @@ function requestIdentity(operation: ReportEditOperation): string {
   return operation.requestId ?? globalThis.crypto?.randomUUID?.() ?? `mr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+function copyDiagnostic(diagnostic: ReportDiagnostic): ReportDiagnostic {
+  const { target, extension, componentPath } = diagnostic;
+  return { ...diagnostic, ...(target ? { target: { ...target } } : {}),
+    ...(extension && typeof extension === "object" ? { extension: { ...extension } } : {}),
+    ...(Array.isArray(componentPath) ? { componentPath: [...componentPath] } : {}) };
+}
+
 /** Explicit persistence bridge. Direct callbacks own one logical editing session;
  * Preview instances isolate a shared bridge automatically. Registration never enables saving. */
 export function createProviderEditing(provider: ReportProvider, options: ProviderEditingOptions = {}): ReportEditingOptions {
@@ -70,8 +77,8 @@ export function createProviderEditing(provider: ReportProvider, options: Provide
   let revision: string | undefined;
   let sourceToken: string | undefined;
   let generation = 0;
-  function remember(result: ReportSaveResult, identity: string, currentGeneration: number): void {
-    if (result.conflicts?.length || identity !== queryIdentity || currentGeneration !== generation) return;
+  function remember(result: Pick<ReportSaveResult, "revision" | "sourceToken">, identity: string, currentGeneration: number): void {
+    if (identity !== queryIdentity || currentGeneration !== generation) return;
     revision = result.revision;
     if (result.sourceToken !== undefined) sourceToken = result.sourceToken;
   }
@@ -91,14 +98,15 @@ export function createProviderEditing(provider: ReportProvider, options: Provide
     });
     if (operation.signal.aborted) throw operation.signal.reason ?? new DOMException("Aborted", "AbortError");
     assertProviderSaveResult(result, batch.edits.length);
-    result.diagnostics?.forEach((diagnostic) => observeOutput(() => options.onDiagnostic?.(diagnostic)));
-    const errors = result.diagnostics?.filter((diagnostic) => diagnostic.severity === "error");
-    if (errors?.length) throw new MachReportError("edit", errors.map((diagnostic) => diagnostic.message).join("；"), { diagnostics: errors });
     const conflicts = result.conflicts?.map((conflict) => ({ source: batch.edits[conflict.editIndex]?.source, address: batch.edits[conflict.editIndex]?.address, message: conflict.message,
       ...(conflict.currentValue === undefined ? {} : { currentValue: conflict.currentValue }),
       revision: conflict.revision ?? result.revision }));
-    remember(result, identity, currentGeneration);
-    return attachProviderSaveBaseline({ revision: result.revision, sourceToken: result.sourceToken, conflicts }, baseline);
+    const receipt = { revision: result.revision, sourceToken: result.sourceToken, conflicts };
+    const errors = result.diagnostics?.filter((diagnostic) => diagnostic.severity === "error").map(copyDiagnostic);
+    if (!errors?.length && !conflicts?.length) remember(receipt, identity, currentGeneration);
+    if (options.onDiagnostic) result.diagnostics?.map(copyDiagnostic).forEach((diagnostic) => observeOutput(() => options.onDiagnostic?.(diagnostic)));
+    if (errors?.length) throw new MachReportError("edit", errors.map((diagnostic) => diagnostic.message).join("；"), { diagnostics: errors });
+    return attachProviderSaveBaseline(receipt, baseline);
   }
   const editing: ReportEditingOptions = {
     requireSource: options.requireSource ?? true,

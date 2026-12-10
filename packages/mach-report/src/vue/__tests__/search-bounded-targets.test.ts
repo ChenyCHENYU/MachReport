@@ -119,24 +119,27 @@ describe("bounded search target lookup", () => {
     await vi.runAllTimersAsync(); expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("starts distant lookups within a bounded neighborhood of a dense grid hit", async () => {
+  it.each([false, true])("starts distant lookups within a bounded neighborhood of a dense grid hit (row span: %s)", async merged => {
     vi.useFakeTimers();
     let reads = 0;
     const rows = 400, columns = 80;
     const source = dense(1);
     source.pages[0]!.components[0] = { kind: "rect", leftMm: 0, topMm: 0, widthMm: columns * 2, heightMm: rows * 2,
-      grid: { colWidthsMm: Array(columns).fill(2), rowHeightsMm: Array(rows).fill(2), cells: Array.from({ length: rows }, () =>
-        Array.from({ length: columns }, () => ({ get text() { reads++; return "needle"; } }))) } };
+      grid: { colWidthsMm: Array(columns).fill(2), rowHeightsMm: Array(rows).fill(2), cells: Array.from({ length: rows }, (_, row) =>
+        Array.from({ length: merged && row === 1 ? columns - 1 : columns }, (_, column) => ({
+          get text() { reads++; return "needle"; }, ...(merged && row === 0 && column === 0 ? { rowSpan: 2 } : {})
+        }))) } };
     const { search } = use(source);
     search.onInput("needle"); await vi.runAllTimersAsync();
-    expect(search.matchCount.value).toBe(rows * columns);
+    expect(search.matchCount.value).toBe(rows * columns - Number(merged));
     for (const ordinal of [25_031, 25_032, 25_033, 19_999]) {
       reads = 0;
       search.matchIndex.value = ordinal;
       expect(search.searching.value).toBe(true);
       await vi.runAllTimersAsync();
       expect(search.searching.value).toBe(false);
-      expect(search.activeMatch.value?.target).toEqual({ componentIndex: 0, rowIndex: Math.floor(ordinal / columns), columnIndex: ordinal % columns, occurrence: 0 });
+      const physical = ordinal + Number(merged);
+      expect(search.activeMatch.value?.target).toEqual({ componentIndex: 0, rowIndex: Math.floor(physical / columns), columnIndex: physical % columns, occurrence: 0 });
       expect(reads).toBeLessThan(400);
     }
   });

@@ -44,7 +44,7 @@ const window = await source.load({ fromPage: 0, limit: 3, signal })
 
 报表视口内的 Page Up、Page Down、Home 和 End 可切换文档页。在当前页已经达到对应页码边界时，按键保留浏览器的滚动行为。导出菜单使用自身的键盘导航。
 
-实例暴露 `gotoPage(一基页码)`、`reload()`、`cancel()`、`export('pdf'|'xlsx')` 和只读 `state`。`export()` 返回验证后的结果，界面菜单负责下载。`loaded` 回传清单副本，`error` 回传可展示的错误，`exported` 回传完整输出。文案复用 `messages` 和配置中心，可覆盖 `documentBuilding/documentComplete/documentFailed/documentRefresh/documentLoading/documentCancel/documentFullExport`，重试按钮使用可选的 `documentRetryPage`（支持 `{page}` 占位符）。
+实例暴露 `gotoPage(一基页码)`、`reload()`、`cancel()`、`export('pdf'|'xlsx')` 和只读 `state`。`export()` 返回验证后的结果，界面菜单负责下载。`loaded` 回传清单副本，`error` 回传可展示的错误，`exported` 表示完整文件已就绪。收到该事件后，宿主仍可在浏览器开始下载前取消、换源或卸载组件。文案复用 `messages` 和配置中心，可覆盖 `documentBuilding/documentComplete/documentFailed/documentRefresh/documentLoading/documentCancel/documentFullExport`，重试按钮使用可选的 `documentRetryPage`（支持 `{page}` 占位符）。
 
 这减少传输与前端计划常驻量。输入获取、聚合、矩阵和最终文件编码仍受各自预算约束，不代表后端可以无界输入或无限制生成。
 

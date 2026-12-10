@@ -1,9 +1,10 @@
 /** Node-only streaming data export. Intentionally excluded from the browser /xlsx entry. */
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { setImmediate as yieldToIo } from "node:timers/promises";
 import { isWritable, type Writable } from "node:stream";
 import ExcelJS from "exceljs";
-import { observeOutput } from "../output/progress";
+import { assertOutputActive, forwardOutputAbort, observeOutput, waitForOutput } from "../output/progress";
 import type { ListAlignment } from "../layout/list-model";
 import { automaticCellAlignment, hasNumericCellFormat } from "../render/cell-style";
 
@@ -86,30 +87,17 @@ function checkedValue(value: unknown): XlsxRowValue {
 }
 
 function checkBudget(signal: AbortSignal, startedAt: number, maxDurationMs?: number): void {
-  if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  assertOutputActive(signal);
   if (maxDurationMs !== undefined && Date.now() - startedAt > maxDurationMs) throw new RangeError("XLSX export exceeded maxDurationMs.");
-}
-
-function withAbort<T>(pending: PromiseLike<T> | T, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(pending).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
 }
 
 async function downstreamReady(stream: Writable, signal: AbortSignal): Promise<void> {
   await yieldToIo();
+  assertOutputActive(signal);
   if (!stream.writableNeedDrain) return;
-  await withAbort(new Promise<void>((resolve, reject) => {
-    const cleanup = () => { stream.removeListener("drain", drained); stream.removeListener("error", failed); signal.removeEventListener("abort", cleanup); };
-    const drained = () => { cleanup(); resolve(); };
-    const failed = (error: Error) => { cleanup(); reject(error); };
-    stream.once("drain", drained);
-    stream.once("error", failed);
-    signal.addEventListener("abort", cleanup, { once: true });
-  }), signal);
+  try { await once(stream, "drain", { signal }); }
+  catch (error) { assertOutputActive(signal); throw error; }
+  assertOutputActive(signal);
 }
 
 function configureSheet<Row>(workbook: ExcelJS.stream.xlsx.WorkbookWriter, options: XlsxStreamOptions<Row>): ExcelJS.Worksheet {
@@ -169,26 +157,33 @@ function cleanupDestination<Row>(destination: Writable, iterator: AsyncIterator<
  */
 export async function writeRowsToXlsx<Row extends object>(rows: AsyncIterable<Row> | Iterable<Row>, options: XlsxStreamOptions<Row>): Promise<XlsxStreamProgress> {
   validateOptions(options);
-  if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  assertOutputActive(options.signal);
   const iterator = rowIterator(rows);
   const controller = new AbortController();
-  const abort = () => controller.abort(options.signal?.reason);
-  options.signal?.addEventListener("abort", abort, { once: true });
+  const stopForwarding = forwardOutputAbort(options.signal, controller);
   const deadline = options.maxDurationMs === undefined ? undefined : setTimeout(() => controller.abort(new RangeError("XLSX export exceeded maxDurationMs.")), options.maxDurationMs);
   const startedAt = Date.now();
   const destination = options.stream ?? createWriteStream(options.filename!);
   const failed = (error: Error) => controller.abort(error);
+  const closed = () => {
+    if (destination.writableFinished) return;
+    const error = new Error("XLSX destination closed before the workbook was written.");
+    failed(Object.assign(error, { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+  };
   destination.on("error", failed);
+  destination.once("close", closed);
   let rowsWritten = 0;
   let completed = false;
   try {
+    assertOutputActive(controller.signal);
     if (destination.destroyed || destination.writableEnded) throw new Error("XLSX destination must be an open writable stream.");
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: destination, useStyles: true, useSharedStrings: false });
     const sheet = configureSheet(workbook, options);
     const alignments = automaticRowAlignments(options.columns);
     while (true) {
       checkBudget(controller.signal, startedAt, options.maxDurationMs);
-      const next = await withAbort(iterator.next(), controller.signal);
+      const next = await waitForOutput(iterator.next(), controller.signal);
+      assertOutputActive(controller.signal);
       if (next.done) break;
       if (rowsWritten >= (options.maxRows ?? MAX_DATA_ROWS)) throw new RangeError("XLSX export exceeded maxRows; no rows were silently omitted.");
       const values = options.columns.map((column) => checkedValue(column.value ? column.value(next.value, rowsWritten) : next.value[column.key]));
@@ -201,14 +196,16 @@ export async function writeRowsToXlsx<Row extends object>(rows: AsyncIterable<Ro
     }
     checkBudget(controller.signal, startedAt, options.maxDurationMs);
     sheet.commit();
-    await withAbort(workbook.commit(), controller.signal);
+    await waitForOutput(workbook.commit(), controller.signal);
+    assertOutputActive(controller.signal);
     completed = true;
     const result = { rowsWritten, elapsedMs: Date.now() - startedAt };
     observeOutput(() => options.onProgress?.(result));
     return result;
   } finally {
     clearTimeout(deadline);
-    options.signal?.removeEventListener("abort", abort);
+    stopForwarding();
+    destination.removeListener("close", closed);
     cleanupDestination(destination, iterator, failed, completed);
   }
 }

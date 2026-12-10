@@ -102,7 +102,7 @@ import { previewTargetVisible } from "./composables/preview-target";
 import { capturePreviewZoomAnchor, restorePreviewZoomAnchor, type ZoomPointer } from "./composables/preview-zoom-anchor";
 import { usePreviewGridSemantics } from "./composables/preview-grid-semantics";
 import { useReportParams } from "./composables/useReportParams";
-import { usePreviewSession } from "./composables/usePreviewSession";
+import { usePreviewSession, type PreviewNotice } from "./composables/usePreviewSession";
 import { type MachReportToolbarOptions, type ReportEmptyState, type ReportPreviewPreferences, type ReportPreviewTool, type ReportInteractionOptions, type ReportPreferencesOptions, type ReportSection, type ReportRefreshOptions } from "./tools";
 
 const props = defineProps({
@@ -174,10 +174,10 @@ const emit = defineEmits<{
 }>();
 
 const errorMessage = ref("");
-const retryingSnapshot = ref(false);
+const retryingSnapshot = shallowRef<{ kind: "host" | "saved" } | null>(null);
 const lastError = shallowRef<Readonly<MachReportStateError> | null>(null);
 
-const exportNotice = ref<{ kind: "error" | "warning" | "progress"; message: string } | null>(null);
+const exportNotice = ref<PreviewNotice | null>(null);
 const currentPage = ref(1);
 const containerRef = ref<HTMLElement | null>(null);
 const viewportRef = ref<HTMLElement | null>(null);
@@ -279,19 +279,21 @@ async function retryRetainedSnapshot(): Promise<void> {
   if (savedPreview.value) { await retrySavedPreview(savedPreview.value); return; }
   const retry = effectiveRefresh.value.stale ? effectiveRefresh.value.retry : undefined;
   if (!retry) { await reload(); return; }
-  retryingSnapshot.value = true;
+  const attempt = { kind: "host" } as const;
+  retryingSnapshot.value = attempt;
   try { await retry(); }
   catch (cause) {
-    if (destroyed) return;
+    if (destroyed || retryingSnapshot.value !== attempt) return;
     const error = normalizeReportLoadError(cause);
     errorMessage.value = error.message;
     reportError(error.message, error.code, error.cause);
-  } finally { retryingSnapshot.value = false; }
+  } finally { if (retryingSnapshot.value === attempt) retryingSnapshot.value = null; }
 }
 
 async function retrySavedPreview(previous: RenderPlan): Promise<void> {
   if (!loadedContext.value) { await reload(); return; }
-  retryingSnapshot.value = true;
+  const attempt = { kind: "saved" } as const;
+  retryingSnapshot.value = attempt;
   errorMessage.value = "";
   try {
     // Read the accepted query scope only. This recovery never executes a save callback.
@@ -303,7 +305,7 @@ async function retrySavedPreview(previous: RenderPlan): Promise<void> {
     errorMessage.value = error.message;
     reportError(error.message, error.code, error.cause);
   } finally {
-    retryingSnapshot.value = false;
+    if (retryingSnapshot.value === attempt) retryingSnapshot.value = null;
   }
 }
 
@@ -320,6 +322,10 @@ const {
 } = usePreviewConfiguration(props, wideReport, (message) => emit("warning", message));
 const hasSavedPreview = computed(() => !!savedPreview.value && savedPreview.value === plan.value);
 const stale = computed(() => hasSavedPreview.value || sessionStale.value || !!plan.value && effectiveRefresh.value.stale === true);
+watch([plan, loadedContext, () => effectiveRefresh.value.key, () => effectiveRefresh.value.stale, () => effectiveRefresh.value.retry], () => {
+  // Pending can toggle during the same host retry. Only changes to its ownership obsolete it.
+  if (retryingSnapshot.value?.kind === "host") retryingSnapshot.value = null;
+}, { flush: "sync" });
 const savedPreviewMessage = computed(() => resolvedMessages.value.savedPreviewRefreshRequired ?? "修改已保存。当前预览尚未同步，请重新读取报表。");
 const interactionBlocked = computed(() => loading.value || stale.value || effectiveRefresh.value.pending === true);
 const pdfToolsEnabled = computed(() => toolState.value.pdf || toolState.value.pdfWindow);
@@ -371,7 +377,7 @@ const { editing, cells, cellStatus, discard, confirmDiscard } = usePreviewEditin
     enabled: () => effectiveGuardChanges.value,
     error: cause => reportError(cause instanceof Error ? cause.message : "修改保护回调失败", "config", cause)
   },
-  changed: edit => { lastError.value = null; exportNotice.value = null; emit("cell-edit", edit); },
+  changed: edit => { lastError.value = null; if (exportNotice.value?.recovery !== "reload") exportNotice.value = null; emit("cell-edit", edit); },
   failed: (message, cause) => { exportNotice.value = { kind: "error", message }; reportError(message, "edit", cause); },
   savedPreviewUnavailable(previous, evidence, cause) {
     if (!session.markSavedPreviewUnavailable(previous, evidence)) return;
@@ -412,7 +418,12 @@ const output = usePreviewOutput({
   feedback: { lastError, notice: exportNotice, reportError, warning: message => emit("warning", message) }
 });
 const { exporting, printing, localPrintCalibration, effectivePrintOptions, canCalibratePrint,
-  testPrintCalibration, print, exportAs, openPdfWindow, getOutputDiagnostics } = output;
+  testPrintCalibration, print, exportAs, openPdfWindow, getOutputDiagnostics, recoveryAction: outputRecoveryAction } = output;
+
+function recoverOutput(event: MouseEvent): void {
+  const restoreFocus = event.currentTarget === document.activeElement;
+  if (output.recover() && restoreFocus) viewportRef.value?.focus({ preventScroll: true });
+}
 
 const dataReview = usePreviewDataReview({
   plan, prefill: effectivePrefill, comparison: effectiveDataComparison, editingOptions: effectiveEditable,
@@ -886,8 +897,11 @@ defineExpose({ ...controller, state });
     <ReportEditBar v-if="effectiveEditable && pageCount > 0" :plan="plan" :history-limited="editing.historyLimited.value" :differences="editing.differences.value" :conflicts="editing.conflicts.value" :pending-count="editing.pendingEdits.value.length" review-conflicts :messages="resolvedMessages" :saving="editing.saving.value" :can-undo="editing.canUndo.value" :can-redo="editing.canRedo.value" :persisted="persistedEditing" :busy="interactionBlocked || importing || !!exporting || printing" @review-conflicts="reviewConflicts" @undo="editing.undo" @redo="editing.redo" @restore="editing.restore" @locate="locateEdit" />
     <input v-if="effectiveExcelImport" ref="importInputRef" class="mrp-import-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden @change="onImportFile" />
     <div v-if="effectiveEditable && pageCount > 0" class="mrp-edit-hint" role="status" aria-live="polite"><template v-if="!editing.saving.value && cellStatus"><span class="mrp-cell-access" :class="{ 'is-editable': cellStatus.editable }">{{ cellStatus.label }}</span><span class="mrp-cell-access-message" :title="cellStatus.message">{{ cellStatus.message }}</span></template><template v-else>{{ editing.saving.value ? resolvedMessages.saving : resolvedMessages.editingHint }}</template></div>
-    <div v-if="exportNotice" class="mrp-export-notice" :class="`mrp-export-${exportNotice.kind}`" role="alert">
-      {{ exportNotice.message }}
+    <div v-if="exportNotice" class="mrp-export-notice" :class="[`mrp-export-${exportNotice.kind}`, { 'mrp-output-actionable': !!outputRecoveryAction }]">
+      <span class="mrp-export-message" :role="exportNotice.kind === 'progress' ? 'status' : 'alert'">
+        {{ exportNotice.message }} <span v-if="outputRecoveryAction?.hint">{{ outputRecoveryAction.hint }}</span>
+      </span>
+      <button v-if="outputRecoveryAction" class="mrp-output-recovery" type="button" :disabled="outputRecoveryAction.disabled" @click="recoverOutput">{{ outputRecoveryAction.label }}</button>
     </div>
     <div v-if="pdfFont.status === 'error' && pdfToolsEnabled" class="mrp-export-notice mrp-export-warning" role="status">
       {{ resolvedMessages.pdfFontUnavailable }}
@@ -895,7 +909,7 @@ defineExpose({ ...controller, state });
     </div>
     <div v-if="stale" class="mrp-export-notice mrp-stale-snapshot" role="status">
       <span>{{ hasSavedPreview ? savedPreviewMessage : resolvedMessages.previousSnapshot }} <span v-if="errorMessage">{{ errorMessage }}</span></span>
-      <button v-if="!loading && !effectiveRefresh.pending" class="mrp-retry" type="button" :disabled="retryingSnapshot" @click="retryRetainedSnapshot">{{ resolvedMessages.retry }}</button>
+      <button v-if="!loading && !effectiveRefresh.pending" class="mrp-retry" type="button" :disabled="!!retryingSnapshot" @click="retryRetainedSnapshot">{{ resolvedMessages.retry }}</button>
     </div>
     <div class="mrp-main">
       <div

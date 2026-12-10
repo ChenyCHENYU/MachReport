@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mount, type VueWrapper } from "@vue/test-utils";
+import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import ReportDocumentPreview from "../ReportDocumentPreview.vue";
 import { page, windowAt } from "./document-fixture";
 import { createReportDocumentSource, type ReportDocumentSource, type ReportDocumentWindowRequest } from "../../server/document-source";
@@ -10,8 +10,12 @@ import { createSSRApp, defineComponent, h } from "vue";
 import { renderToString } from "vue/server-renderer";
 import { provideMachReportConfig } from "../config";
 
-const wrappers: VueWrapper[] = []; afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.unstubAllGlobals(); });
-function preview(source: ReportDocumentSource) { const wrapper = mount(ReportDocumentPreview, { props: { source, height: "550px" }, attachTo: document.body }); wrappers.push(wrapper); return wrapper; }
+const wrappers: VueWrapper[] = []; afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+function preview(source: ReportDocumentSource, onExported?: (output: ReportRuntimeExportResult) => void) { const wrapper = mount(ReportDocumentPreview, { props: { source, height: "550px", onExported }, attachTo: document.body }); wrappers.push(wrapper); return wrapper; }
+async function clickPdfExport(wrapper: VueWrapper): Promise<void> {
+  await wrapper.get(".mrp-export-trigger").trigger("click");
+  await wrapper.findAll('[role="menuitem"]').find(button => button.text().includes("PDF"))!.trigger("click");
+}
 interface Handle { gotoPage(page: number): Promise<void>; reload(): Promise<void>; cancel(): void; export(format: "pdf" | "xlsx"): Promise<ReportRuntimeExportResult> }
 describe("remote page-window preview", () => {
   it("does not offer a complete file for a document without committed pages", async () => {
@@ -148,11 +152,29 @@ describe("remote page-window preview", () => {
     await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toBe("Replacement"));
     expect(wrapper.emitted("exported")).toBeUndefined(); expect(wrapper.emitted("error")).toBeUndefined();
   });
+  it.each(["in the listener", "in a microtask", "on unmount"])("does not start a stale download when cancelled %s", async (when) => {
+    const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const createUrl = vi.spyOn(URL, "createObjectURL");
+    const output: ReportRuntimeExportResult = { bytes: new Uint8Array([37, 80, 68, 70]), format: "pdf", contentType: "application/pdf", stats: { rows: 0, cells: 0, pages: 2, durationMs: 0 }, diagnostics: [], revisions: {} };
+    const onExported = vi.fn(() => {
+      const cancel = () => (wrapper.vm as unknown as Handle).cancel();
+      if (when === "in a microtask") queueMicrotask(cancel);
+      else if (when === "on unmount") { wrappers.splice(wrappers.indexOf(wrapper), 1); wrapper.unmount(); }
+      else cancel();
+    });
+    const wrapper = preview({ load: async input => windowAt(input.fromPage, 2), export: async () => output }, onExported);
+    await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toContain("Page 1"));
+    await clickPdfExport(wrapper);
+    await flushPromises();
+    expect(onExported).toHaveBeenCalledExactlyOnceWith(output);
+    expect(createUrl).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+    expect(wrapper.emitted("error")).toBeUndefined();
+  });
   it("treats a regular Error named AbortError as cancellation in the export menu", async () => {
     const wrapper = preview({ load: async input => windowAt(input.fromPage, 2), export: async () => { throw Object.assign(new Error("Adapter cancelled"), { name: "AbortError" }); } });
     await vi.waitFor(() => expect(wrapper.find(".mr-page").text()).toContain("Page 1"));
-    await wrapper.find(".mrp-export-trigger").trigger("click");
-    await wrapper.findAll('[role="menuitem"]').find(button => button.text().includes("PDF"))!.trigger("click");
+    await clickPdfExport(wrapper);
     await vi.waitFor(() => expect(wrapper.find('[aria-busy="true"]').exists()).toBe(false));
     expect(wrapper.emitted("error")).toBeUndefined(); expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });

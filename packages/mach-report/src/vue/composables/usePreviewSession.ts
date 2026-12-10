@@ -16,6 +16,7 @@ import { useLoadTiming } from "./useReportSearch";
 import type { usePreviewTask } from "./usePreviewTask";
 import { usePreviewDiagnostics } from "./usePreviewDiagnostics";
 import { hasOldSavedPreviewData, type SavedPreviewEvidence } from "./saved-preview-freshness";
+import type { PreviewOutputOperation } from "./usePrintExport";
 
 export interface PreviewQueryCandidate {
   plan: RenderPlan;
@@ -23,7 +24,7 @@ export interface PreviewQueryCandidate {
   accept(beforeEvents?: () => void): boolean;
 }
 
-export type PreviewNotice = { kind: "error" | "warning" | "progress"; message: string };
+export type PreviewNotice = { kind: "error" | "warning" | "progress"; message: string; recovery?: "reload" | PreviewOutputOperation };
 /** A query or import owns a generation and a captured source context, never the live form. */
 export function usePreviewSession({ source, policy, feedback, view, events, task, diagnostics }: {
   source: { ids(): string[]; fetcher(): PlanFetcher | null; readParams(): { params?: Record<string, string>; error?: MachReportError; quiet: boolean }; invalidParams(): void };

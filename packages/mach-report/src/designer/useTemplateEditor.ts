@@ -182,7 +182,7 @@ export function useTemplateEditor(
   const snapshot = () => historySnapshot.value;
   const history = useTemplateHistory(snapshot());
   const historyViewRevision = ref(0);
-  let historyView: { read: () => TemplateHistoryContext; restore: (context: TemplateHistoryContext) => void } | undefined;
+  let historyView: { read: () => TemplateHistoryContext; restore: (context: TemplateHistoryContext) => void; reset?(): void } | undefined;
   function connectHistoryView(view: NonNullable<typeof historyView>): void {
     historyView = view;
     history.annotate(view.read());
@@ -267,6 +267,7 @@ export function useTemplateEditor(
     selected.value = 0;
     columns.clearSelection(); columns.cancelFieldChange();
     localDrafts.value = {}; localRevision.value++; toolEpoch.value++;
+    historyView?.reset?.();
     history.reset(snapshot(), historyView?.read());
   }
   watch(
@@ -319,12 +320,14 @@ export function useTemplateEditor(
   function transaction(
     change: (document: ReportTemplateDocument) => void,
     action: TemplateHistoryAction = "historyTemplate",
+    options?: { resetView?: boolean },
   ): boolean {
     if (!canEdit()) return false;
     try {
       const candidate = copyDraft();
       change(candidate);
       documentState.replace(candidate);
+      if (options?.resetView) historyView?.reset?.();
       changed(undefined, action);
       return true;
     } catch (cause) {
@@ -337,7 +340,7 @@ export function useTemplateEditor(
       error.value = messages.value.toolsPending;
       return false;
     }
-    return transaction(document => { document.template = parseReportTemplate({ ...document, template }).template; });
+    return transaction(document => { document.template = parseReportTemplate({ ...document, template }).template; }, "historyTemplate", { resetView: true });
   }
   async function replaceDocument(
     value: ReportTemplateDocument,
@@ -352,6 +355,7 @@ export function useTemplateEditor(
       draft.value = candidate;
       selected.value = 0;
       columns.clearSelection();
+      historyView?.reset?.();
       changed(undefined, action);
       return true;
     } catch (cause) {
@@ -384,6 +388,7 @@ export function useTemplateEditor(
       draft.value = document;
       selected.value = 0;
       columns.clearSelection();
+      historyView?.reset?.();
       changed(undefined, "historyJson");
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -501,6 +506,7 @@ export function useTemplateEditor(
       toolEpoch.value++; toolDrafts.restore(record.tools);
       const ruleKey = Object.keys(record.tools).find(key => key.startsWith("rules:"));
       if (ruleKey) { const [, pageIndex, componentIndex] = ruleKey.split(":"); const index = lists.value.findIndex(item => item.pageIndex === Number(pageIndex) && item.componentIndex === Number(componentIndex)); if (index >= 0) selected.value = index; }
+      historyView?.reset?.();
       history.reset(snapshot(), historyView?.read());
       if (serializeReportTemplate(latest) !== original.value) conflict.begin(latest);
       emit("update:modelValue", copyDraft());

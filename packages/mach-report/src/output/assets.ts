@@ -4,7 +4,7 @@ import { OutputFidelityError, type OutputDiagnostic, type OutputDiagnosticOption
 import { createDiagnosticCollector, type DiagnosticSummary } from "./diagnostic-collector";
 import { notifyOutputDiagnostic } from "./diagnostic-notification";
 import { waitForOutput, assertOutputActive } from "./progress";
-import { createImageMediaInspector, ImageMediaError, type ImageMediaOptions } from "./media";
+import { assetImageInspector, ImageMediaError, type createImageMediaInspector, type ImageMediaOptions } from "./media";
 import { outputPageRange, type OutputPageRange } from "./page-range";
 
 export type ImageComponentKind = "image" | "chart" | "barcode" | "qrcode";
@@ -176,7 +176,7 @@ function prepareAssetInspection(plan: RenderPlan, options: ResolvePlanAssetsOpti
   const collection = { components: new Set<PlanComponent>(), invalidContainer: undefined as string | undefined };
   assertBoundedRenderTree(plan, collection, range);
   const budget = assetBudget(options);
-  const inspectImage = createImageMediaInspector(options);
+  const inspectImage = assetImageInspector(options);
   if (collection.invalidContainer) throw new TypeError(`${collection.invalidContainer}: 组件树容器应为数组`);
   inspectExistingMedia(collection.components, inspectImage, options.signal);
   return { budget, inspectImage };

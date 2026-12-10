@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-2.29.0-2563eb" alt="Source version 2.29.0" />
+  <img src="https://img.shields.io/badge/source-2.30.0-2563eb" alt="Source version 2.30.0" />
   <a href="https://www.npmjs.com/package/@agile-team/mach-report"><img src="https://img.shields.io/npm/v/@agile-team/mach-report?label=npm&color=3178c6" alt="npm version" /></a>
   <a href="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml"><img src="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-authorization%20required-dc2626" alt="Authorization required" /></a>
@@ -96,13 +96,13 @@ MachReport 把模板、数据和输出分开：用 TypeScript DSL 或 JSON 定�
 
 首次取数的自有快照物化、字段校验与声明式计算按工作量分片，支持取消；安全捕获和部分聚合仍有同步边界。普通接入无需添加配置。超大文档可选 `ReportDocumentPreview :source="source"`，只读取有界页窗口，读页失败时可保留当前内容并原位重试。完整导出使用后端固定的文档版本。参见 [大报表按页预览](./docs/DOCUMENT_PREVIEW.md)。
 
-多个预览可共用 `createProviderEditing` 配置，包内为每个实例隔离保存回执。底层编辑候选在读取时提供独立预览，校验和提交拒绝被修改的候选；自定义执行器与本地导出回调使用一致的结果校验。慢偏好存储合并连续修改，搜索定位复用有界命中索引，使用侧无需增加配置。
+多个预览可共用 `createProviderEditing` 配置，包内为每个实例隔离保存回执。底层编辑候选在读取时提供独立预览，校验和提交拒绝被修改的候选；自定义执行器与本地导出回调使用一致的结果校验。慢偏好存储合并连续修改。搜索定位复用有界命中索引，同段落跨格式文字合为一次命中，保留原样式和定位地址。
 
 稳定业务键的数据源自动维护编辑重算会话，独立报表默认隔离，镜像来源可显式共享。保存回执更新可见修订列和依赖它的计算与页码。回执已确认但重算失败时，可刷新预览恢复，已知旧快照保持只读。导出等待在途事务，工作簿公式显示缓存结果。严格输出拒绝已知缺字或损坏图片，宽松策略返回明确诊断。
 
 设计工具按需加载，字段映射、组件绑定与标签主键共用可搜索的有界候选，支持键盘、输入法和已有字段。多选列一次应用列宽、对齐、数字格式与文字样式，一次撤销；混合属性保持不动。Excel 提示可按 Sheet / 单元格定位，折叠摘要保留准确数量。绑定图表仍使用标明范围的真实样本。
 
-连续 Excel 和密集单页图片绘制按工作量让出执行并响应取消。可选自动执行同时估算主表与附加表，隔离编码并覆盖最终压缩期硬取消；已准备结果原样交付，无需再次取数。输出诊断保留有界定位样本与准确总数，显式完整诊断接口继续可用。
+连续 Excel 和密集单页图片绘制按工作量让出执行并响应取消；Node 流式 Excel 也会在下载提前断开时退出并关闭取数迭代器。按页文档为失败状态预留容量，已提交的页可继续查看。可选自动执行同时估算主表与附加表，隔离编码并覆盖最终压缩期硬取消。输出诊断保留有界定位样本与准确总数，显式完整诊断接口继续可用。
 
 ### 项目接入体验
 
@@ -122,7 +122,7 @@ MachReport 把模板、数据和输出分开：用 TypeScript DSL 或 JSON 定�
 | 轻量模板工作流 | `/designer` 的 `useTemplateWorkbench` 复用草稿保护、操作去重与可等待套用，项目提供业务回调 |
 | 单次 Excel 编码 | `additionalSheets` 在编码前追加说明表，`sheetNames` 可跨 Worker 传递，继续修改工作簿可用 `renderPlanToWorkbook` |
 
-保留旧快照期间通过 `state.stale` 识别来源状态，编辑与输出同步暂停。刷新策略、导出菜单扩展和偏好作用域见 [交互指南](./docs/INTERACTION.md)。
+保留旧快照期间通过 `state.stale` 识别来源状态，编辑与输出同步暂停。导出失败会保留当前预览和原始异常，可恢复故障提供手动重试或刷新入口。刷新策略、导出菜单扩展和偏好作用域见 [交互指南](./docs/INTERACTION.md#统一导出入口)。
 
 设计与标签工作台按模板身份复用刷新策略，避免控制器状态变化反复触发预览更新；后台草稿暂存沿用既有工具栏状态，不增加会顶动画布的提示行。使用侧不需要缓存配置或增加参数。
 
@@ -749,7 +749,7 @@ CI 在隔离消费测试中生成带提交 SHA 和摘要的 npm 归档，兼容�
 
 ## 版本与授权
 
-当前源码版本为 `2.29.0`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
+当前源码版本为 `2.30.0`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
 
 Copyright © 2026 ChenyCHENYU (Agile Team). All rights reserved.
 

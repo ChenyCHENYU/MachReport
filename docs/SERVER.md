@@ -94,7 +94,9 @@ const window = await readReportDocumentPages(documents, {
 
 低层 `create → append → complete` 支持生产者与读者并行：append 只追加一页，以 revision 做 CAS；已提交页不会被覆盖，complete 后禁止追加。读取必须指定 version，避免切换查询后混入旧页。`scope` 必须从宿主已认证上下文取得，不能直接信任前端租户参数；version 是不可复用的生成实例身份，删除后再次生成也应换新 version。
 
-默认最多 32 份文档、总计 64 MB、每份 10000 页、单页 4 MB、清单 1 MB。读取默认 4 页/8 MB，单次最多 32 页；满容量显式报错，不偷偷驱逐正在查看的文档。`writeReportDocument` 取消/失败时尝试以 CAS 标记 `failed`（cancelled/generation），保留已提交页并抛出原始错误；存储故障导致失败标记未写入时仍保持 building，由宿主任务状态核对。低层生产者可以显式调用 `fail`。不得将 building/failed 当作完整可交付报表。
+默认最多 32 份文档、总计 64 MB、每份 10000 页、单页 4 MB、清单 1 MB。读取默认 4 页/8 MB，单次最多 32 页。内存和 Node 文件存储在创建及追加时从总容量和清单预算中预留默认失败状态所需的空间。容量不足时拒绝本次写入，已提交页可继续读取。清单的 `bytes` 仍为清单和页面的实际字节数。
+
+`writeReportDocument` 取消或失败时以 CAS 写入默认 `failed` 状态（`cancelled` 或 `generation`），保留已提交页并抛出原始错误。低层生产者使用 `fail` 提供自定义说明时，较长文案仍受容量限制。存储故障或未预留空间的旧文档可能仍为 `building`，由宿主任务状态核对。只有 `complete` 文档可作为完整报表交付。
 
 等待异步生产者下一页时也响应取消，迟到结果不会追加；生产者应同时使用 signal 关闭自己的数据库/网络资源。可传现有 PreparedReport 的 plan 头与页面，完成时附上 metadata，保存同次查询的统计、来源修订与诊断；metadata 页数须与已提交页一致。删除会清理页面和清单，不保存永久墓碑；宿主须使用不复用的 version，避免删除后复用相同身份造成旧读者歧义。
 

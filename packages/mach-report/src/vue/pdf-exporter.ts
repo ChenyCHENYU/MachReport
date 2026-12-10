@@ -3,6 +3,7 @@ import type { OutputTaskOptions } from "../output/progress";
 import { assertOutputActive, waitForOutput } from "../output/progress";
 import type { RenderPlan } from "@agile-team/mach-report";
 import type { ReportPdfFontOptions } from "../server/types";
+import { rethrowOutputModuleLoadFailure } from "./composables/output-failure";
 
 /** available 仅表示字体资源可达；实际导出仍会校验文字能否编码。 */
 export type PdfFontStatus = "unchecked" | "checking" | "available" | "disabled" | "unverified" | "error";
@@ -176,7 +177,7 @@ export function createDefaultPdfExporter(
   const exporter: PdfExporter = async (plan, onWarning, task = {}) => {
     assertOutputActive(task.signal);
     if (!pdfModule) {
-      pdfModule = await import("@agile-team/mach-report/pdf");
+      pdfModule = await import("@agile-team/mach-report/pdf").catch(rethrowOutputModuleLoadFailure);
     }
     assertOutputActive(task.signal);
     const font = await requiredFont(options.fontUrl, pdfModule.loadFontWithCache, task.signal);
@@ -207,7 +208,7 @@ export function createDefaultPdfExporter(
   exporter.prepare = async (signal) => {
     assertOutputActive(signal);
     if (!options.fontUrl) return {};
-    const { loadFontWithCache } = await import("../pdf/font-loader");
+    const { loadFontWithCache } = await import("../pdf/font-loader").catch(rethrowOutputModuleLoadFailure);
     const font = await requiredFont(options.fontUrl, loadFontWithCache, signal);
     return font ? { customFontBytes: font } : {};
   };

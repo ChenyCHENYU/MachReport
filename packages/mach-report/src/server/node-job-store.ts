@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import type { FileHandle } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { archiveJob, jobByteLength, jobChargedBytes, jobStoreBudget, pruneSettings, terminalJob, validateJobTombstone, type ReportJobStoreBudgetOptions, type ReportJobTombstone } from "./job-retention";
@@ -12,40 +11,77 @@ function fileName(scope: string, id: string): string { return createHash("sha256
 async function readOptional(file: string): Promise<string | undefined> {
   try { return await fs.readFile(file, "utf8"); } catch (error) { if (errorCode(error) === "ENOENT") return; throw error; }
 }
-async function recoverLock(file: string, recover: boolean): Promise<void> {
-  if (!recover) throw new ReportJobError("conflict", "任务目录已有写入进程；多实例请使用数据库CAS适配器");
+interface WriterLock { file: string; token: string }
+const WRITER_LOCK = ".writer-lock";
+const LOCK_TEMP = /^\.writer-lock\.pending-([1-9]\d*)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+function ownerState(pid: unknown): "live" | "dead" | "unknown" {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) return "unknown";
+  try { process.kill(pid, 0); return "live"; }
+  catch (error) { return errorCode(error) === "ESRCH" ? "dead" : "unknown"; }
+}
+
+async function abandonedLock(file: string, recovery: boolean): Promise<boolean> {
   const text = await readOptional(file);
-  if (text === undefined) return;
-  let owner: { pid?: number };
-  try { owner = JSON.parse(text) as { pid?: number }; }
+  if (text === undefined) return false;
+  let owner: { pid?: unknown } | null;
+  try { owner = JSON.parse(text) as { pid?: unknown } | null; }
   catch { throw new ReportJobError("conflict", "任务锁尚未完整写入或已损坏，拒绝自动移除"); }
-  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid! < 1) throw new ReportJobError("conflict", "任务锁身份无效，拒绝自动移除");
-  try { process.kill(owner.pid!, 0); } catch (error) {
-    if (errorCode(error) === "ESRCH") { await fs.unlink(file); return; }
+  const state = ownerState(owner?.pid);
+  if (state === "dead") return true;
+  if (state === "unknown") throw new ReportJobError("conflict", "无法确认任务锁持有者已退出，拒绝自动移除");
+  throw new ReportJobError("conflict", recovery ? "任务目录恢复正在进行，请稍后重试" : "任务目录的写入进程仍在运行");
+}
+
+async function writeLockFile(file: string, contents: string): Promise<void> {
+  const handle = await fs.open(file, "wx", 0o600);
+  try {
+    try { await handle.writeFile(contents); await handle.sync(); }
+    finally { await handle.close(); }
+  } catch (error) { await fs.unlink(file).catch(() => undefined); throw error; }
+}
+
+async function publishLock(file: string): Promise<WriterLock> {
+  const token = randomUUID(), contents = JSON.stringify({ pid: process.pid, token });
+  const temporary = path.join(path.dirname(file), `${WRITER_LOCK}.pending-${process.pid}-${token}`);
+  await writeLockFile(temporary, contents);
+  try { await fs.link(temporary, file); }
+  catch (error) {
+    if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM"].includes(errorCode(error) ?? "")) throw error;
+    await writeLockFile(file, contents);
+  } finally { await fs.unlink(temporary).catch(() => undefined); }
+  return { file, token };
+}
+
+async function releaseLock(lock: WriterLock): Promise<void> {
+  const value = await readOptional(lock.file);
+  if (value && (JSON.parse(value) as { token?: string }).token === lock.token) await fs.unlink(lock.file);
+}
+
+function recoveryPath(writer: string, level: number): string {
+  return level === 0 ? writer : level === 1 ? `${writer}.recovery` : `${writer}.recovery.${level}`;
+}
+
+async function acquireLock(writer: string, recover: boolean, level = 0): Promise<WriterLock> {
+  const file = recoveryPath(writer, level);
+  try { return await publishLock(file); }
+  catch (error) { if (errorCode(error) !== "EEXIST") throw error; }
+  if (!recover) throw new ReportJobError("conflict", "任务目录已有写入进程；多实例请使用数据库CAS适配器");
+  await abandonedLock(file, level > 0);
+  // Only the next recovery lock may remove this level's abandoned lock.
+  const recovery = await acquireLock(writer, true, level + 1);
+  let acquired: WriterLock;
+  try {
+    if (await abandonedLock(file, level > 0)) await fs.unlink(file);
+    acquired = await publishLock(file);
+  } catch (error) {
+    await releaseLock(recovery).catch(() => undefined);
+    if (errorCode(error) === "EEXIST") throw new ReportJobError("conflict", "任务目录已被其他进程打开");
     throw error;
   }
-  throw new ReportJobError("conflict", "任务目录的写入进程仍在运行");
-}
-async function recoverWriter(file: string, recover: boolean): Promise<FileHandle> {
-  if (!recover) throw new ReportJobError("conflict", "任务目录已有写入进程；多实例请使用数据库CAS适配器");
-  const recoveryFile = file + ".recovery";
-  let guard: FileHandle;
-  try { guard = await fs.open(recoveryFile, "wx", 0o600); }
-  catch (error) { if (errorCode(error) === "EEXIST") throw new ReportJobError("conflict", "任务目录恢复正在进行，请稍后重试"); throw error; }
-  try {
-    await guard.writeFile(JSON.stringify({ pid: process.pid }));
-    await recoverLock(file, true);
-    return await fs.open(file, "wx", 0o600);
-  } finally { await guard.close(); await fs.unlink(recoveryFile); }
-}
-async function lockDirectory(directory: string, recover: boolean): Promise<{ file: string; token: string; handle: FileHandle }> {
-  const file = path.join(directory, ".writer-lock"), token = randomUUID();
-  let handle: FileHandle;
-  try { handle = await fs.open(file, "wx", 0o600); }
-  catch (error) { if (errorCode(error) !== "EEXIST") throw error; handle = await recoverWriter(file, recover); }
-  try { await handle.writeFile(JSON.stringify({ pid: process.pid, token })); await handle.sync(); }
-  catch (error) { await handle.close(); await fs.unlink(file).catch(() => undefined); throw error; }
-  return { file, token, handle };
+  try { await releaseLock(recovery); }
+  catch (error) { await releaseLock(acquired).catch(() => undefined); throw error; }
+  return acquired;
 }
 interface FileJobState {
   records: Map<string, { record: ReportJobRecord; bytes: number }>;
@@ -70,6 +106,12 @@ async function loadRecords(directory: string, budget: ReturnType<typeof jobStore
   const entries = await fs.readdir(directory);
   // Exclusive writer lock is already held: these are uncommitted remnants from a crashed writer.
   for (const file of entries.filter((name) => /^\.pending-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(name))) await fs.unlink(path.join(directory, file));
+  for (const file of entries) {
+    const pending = LOCK_TEMP.exec(file);
+    if (pending && ownerState(Number(pending[1])) === "dead") {
+      await fs.unlink(path.join(directory, file)).catch((error: unknown) => { if (errorCode(error) !== "ENOENT") throw error; });
+    }
+  }
   const files = entries.filter((file) => /^[a-f0-9]{64}\.json$/.test(file));
   if (files.length > budget.maxRecords + budget.maxTombstones) throw new ReportJobError("capacity", "持久任务数量超过目录预算");
   const state: FileJobState = { records: new Map(), tombstones: new Map(), bytes: 0, tombstoneBytes: 0 };
@@ -95,10 +137,10 @@ async function writeAtomic(directory: string, file: string, text: string): Promi
 export async function openFileReportJobStore(options: FileReportJobStoreOptions): Promise<FileReportJobStore> {
   const directory = path.resolve(options.directory), budget = jobStoreBudget(options);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const lock = await lockDirectory(directory, options.recoverDeadOwner ?? false);
+  const lock = await acquireLock(path.join(directory, WRITER_LOCK), options.recoverDeadOwner ?? false);
   let state: FileJobState;
   try { state = await loadRecords(directory, budget); }
-  catch (error) { await lock.handle.close(); await fs.unlink(lock.file); throw error; }
+  catch (error) { await releaseLock(lock); throw error; }
   let closed = false, pending = Promise.resolve();
   let closePromise: Promise<void> | undefined;
   const ensureOpen = () => { if (closed) throw new ReportJobError("closed", "持久任务存储已关闭"); };
@@ -168,9 +210,7 @@ export async function openFileReportJobStore(options: FileReportJobStoreOptions)
         closed = true;
         closePromise = (async () => {
           await pending;
-          await lock.handle.close();
-          const value = await readOptional(lock.file);
-          if (value && (JSON.parse(value) as { token: string }).token === lock.token) await fs.unlink(lock.file);
+          await releaseLock(lock);
         })();
       }
       return closePromise;

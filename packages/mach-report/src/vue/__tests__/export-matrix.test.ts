@@ -2,9 +2,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import ReportPreview from "../ReportPreview.vue";
-import { buildWordHtml, usePrintExport } from "../composables/usePrintExport";
+import { buildWordHtml, usePreviewPrintExport, usePrintExport } from "../composables/usePrintExport";
 import { createDefaultPdfExporter } from "../pdf-exporter";
 import { ref, shallowRef } from "vue";
+import * as report from "@agile-team/mach-report";
 import type { RenderPlan } from "@agile-team/mach-report";
 
 const plan: RenderPlan = {
@@ -32,6 +33,111 @@ describe("buildWordHtml（Word 兼容导出）", () => {
     expect(html).toContain("@page p210x297");
     expect(html).toContain("@page p297x210");
     expect(html).not.toContain("<!doctype html><html><head>"); // 头部被 Word 版替换
+  });
+});
+
+describe("preview output failure details", () => {
+  it("retains the raw PDF error and distinguishes a shared download from a PDF window", async () => {
+    const cause = Object.assign(new Error("字体不可用"), { code: "FONT_LOAD" });
+    const exporter = vi.fn(async () => { throw cause; });
+    const onError = vi.fn();
+    const viewer = { closed: false, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockReturnValue(viewer as unknown as Window);
+    const api = usePreviewPrintExport(shallowRef(plan), { getPdfExporter: () => exporter, onError });
+    try {
+      await Promise.all([api.exportAs("pdf"), api.exportAs("pdf")]);
+      expect(exporter).toHaveBeenCalledOnce();
+      expect(onError).toHaveBeenCalledExactlyOnceWith("PDF 导出失败: 字体不可用", "pdf", cause, "pdf");
+      expect(onError.mock.calls[0]?.[2]).toBe(cause);
+      api.openPdfWindow();
+      expect(open).toHaveBeenCalledWith("", "_blank");
+      await vi.waitFor(() => expect(onError).toHaveBeenNthCalledWith(2, "PDF 预览失败: 字体不可用", "pdf", cause, "pdf-window"));
+      expect(viewer.close).toHaveBeenCalledOnce();
+    } finally { api.dispose(); open.mockRestore(); }
+  });
+
+  it("retains a structured Excel error and normalizes the excel alias", async () => {
+    const cause = Object.freeze({ code: "ENCODER_UNAVAILABLE", signal: Symbol("raw") });
+    const xlsx = await import("@agile-team/mach-report/xlsx");
+    const encoder = vi.spyOn(xlsx, "renderPlanToXlsx").mockRejectedValue(cause);
+    const onError = vi.fn();
+    const api = usePreviewPrintExport(shallowRef(plan), { getPdfExporter: () => async () => new Uint8Array(), onError });
+    try {
+      await api.exportAs("excel");
+      expect(onError).toHaveBeenCalledExactlyOnceWith("Excel 导出失败", "export", cause, "xlsx");
+      expect(onError.mock.calls[0]?.[2]).toBe(cause);
+    } finally { api.dispose(); encoder.mockRestore(); }
+  });
+
+  it("retains a synchronous Excel option failure before invoking the codec", async () => {
+    const cause = new Error("Excel options unavailable"), onError = vi.fn(), onBusy = vi.fn();
+    const api = usePreviewPrintExport(shallowRef(plan), {
+      getPdfExporter: () => async () => new Uint8Array(), getXlsxOptions: () => { throw cause; }, onBusy, onError
+    });
+    try {
+      await api.exportAs("xlsx");
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(cause.message), "export", cause, "xlsx");
+      expect(onBusy).not.toHaveBeenCalled();
+    } finally { api.dispose(); }
+  });
+
+  it("routes image and markup failures to their exact canonical operations", async () => {
+    const imageCause = new Error("image encoder unavailable"), markupCause = new Error("download unavailable");
+    const renderImages = vi.spyOn(report, "renderPlanToImages").mockRejectedValue(imageCause);
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockImplementation(() => { throw markupCause; });
+    const onError = vi.fn();
+    const api = usePreviewPrintExport(shallowRef(plan), { getPdfExporter: () => async () => new Uint8Array(), onError });
+    try {
+      await api.exportAs("image");
+      await api.exportAs("html");
+      await api.exportAs("doc");
+      expect(onError).toHaveBeenNthCalledWith(1, expect.stringContaining(imageCause.message), "export", imageCause, "png");
+      expect(onError).toHaveBeenNthCalledWith(2, expect.stringContaining(markupCause.message), "export", markupCause, "html");
+      expect(onError).toHaveBeenNthCalledWith(3, expect.stringContaining(markupCause.message), "export", markupCause, "word");
+    } finally { api.dispose(); createUrl.mockRestore(); renderImages.mockRestore(); }
+  });
+
+  it("keeps the typed print preparation cause and cleans up the failed iframe", async () => {
+    const onError = vi.fn();
+    const api = usePreviewPrintExport(shallowRef(plan), {
+      getPdfExporter: () => async () => new Uint8Array(), getPrintOptions: () => ({ resourceTimeoutMs: 0 }), onError
+    });
+    try {
+      await api.print();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(String), "print", expect.objectContaining({ code: "print-resource", kind: "config" }), "print");
+      expect(document.querySelector("iframe")).toBeNull();
+    } finally { api.dispose(); }
+  });
+
+  it.each(["sync", "async"])("reports %s readiness failure without allowing an output retry", async (mode) => {
+    const cause = new Error("editor is blocked"), onError = vi.fn();
+    const getPdfExporter = vi.fn(() => async () => new Uint8Array());
+    const api = usePreviewPrintExport(shallowRef(plan), {
+      onError, getPdfExporter, beforeOutput: () => {
+        if (mode === "sync") throw cause;
+        return Promise.reject(cause);
+      }
+    });
+    try {
+      await api.exportAs("pdf");
+      expect(onError).toHaveBeenCalledExactlyOnceWith(cause.message, "export", cause);
+      expect(getPdfExporter).not.toHaveBeenCalled();
+    } finally { api.dispose(); }
+  });
+
+  it("silences an old raw failure after the output generation is invalidated", async () => {
+    let reject!: (reason: unknown) => void;
+    const onError = vi.fn(), cause = new Error("old readiness failure");
+    const api = usePreviewPrintExport(shallowRef(plan), {
+      onError, getPdfExporter: () => async () => new Uint8Array(), beforeOutput: () => new Promise((_resolve, fail) => { reject = fail; })
+    });
+    try {
+      const pending = api.exportAs("pdf");
+      api.invalidatePending();
+      reject(cause);
+      await pending;
+      expect(onError).not.toHaveBeenCalled();
+    } finally { api.dispose(); }
   });
 });
 

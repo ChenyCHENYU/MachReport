@@ -38,10 +38,14 @@ export function forwardOutputAbort(source: AbortSignal | undefined, target: Abor
   if (source?.aborted) abort();
   return () => source?.removeEventListener("abort", abort);
 }
-/** Opt-in yielding lets a browser consume cancellation and paint stage progress between units. */
-export async function outputCheckpoint(options: OutputTaskOptions, completed: number, total: number): Promise<void> {
+/** Counts remain exact; an operation may share its work scheduler instead of yielding per unit. */
+export async function outputCheckpoint(options: OutputTaskOptions, completed: number, total: number, schedule?: () => Promise<void> | undefined): Promise<void> {
   notifyOutputProgress(options, completed, total);
-  if (options.signal || options.onProgress) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  if (options.signal || options.onProgress) {
+    // Preserve the final paint/cancellation opportunity, including for a single small output.
+    const pending = schedule && completed < total ? schedule() : new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (pending) await pending;
+  }
   assertOutputActive(options.signal);
 }
 

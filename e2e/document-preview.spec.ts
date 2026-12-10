@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 
-interface DocumentFixture { calls: number[]; loaded: number; fail: boolean; handle: { gotoPage(page: number): Promise<void>; cancel(): void } }
+interface DocumentFixture { calls: number[]; loaded: number; fail: boolean; cancelOnExported: boolean; exportsReady: number; downloadsStarted: number; handle: { gotoPage(page: number): Promise<void>; cancel(): void } }
 declare global { interface Window { __documentFixture: DocumentFixture } }
 const require = createRequire(new URL("../packages/mach-report/package.json", import.meta.url));
 const { PDFDocument } = require("pdf-lib") as typeof import("../packages/mach-report/node_modules/pdf-lib");
@@ -16,7 +16,12 @@ test("remote document navigation stays bounded and exports every pinned page", a
     const { createApp, h } = await import(vueUrl) as typeof import("vue");
     const { ReportDocumentPreview } = await import(vueEntry) as typeof import("../packages/mach-report/src/vue/index");
     const { renderPlanToPdf } = await import(pdfEntry) as typeof import("../packages/mach-report/src/pdf");
-    const fixture: DocumentFixture = { calls: [], loaded: 0, fail: false, handle: undefined! }; window.__documentFixture = fixture;
+    const fixture: DocumentFixture = { calls: [], loaded: 0, fail: false, cancelOnExported: false, exportsReady: 0, downloadsStarted: 0, handle: undefined! }; window.__documentFixture = fixture;
+    const clickAnchor = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      if (this.download === "report.pdf") fixture.downloadsStarted++;
+      clickAnchor.call(this);
+    };
     const makePage = (index: number) => ({ pageWidthMm: 80, pageHeightMm: 55, components: [{ kind: "text" as const, leftMm: 5, topMm: 5, widthMm: 60, heightMm: 10, text: `Record ${index + 1}` }] });
     const remote = {
       async load({ fromPage, limit }: { fromPage: number; limit: number }) {
@@ -32,7 +37,10 @@ test("remote document navigation stays bounded and exports every pinned page", a
       }
     };
     const target = document.createElement("div"); target.id = "document-preview-fixture"; target.style.cssText = "position:fixed;inset:20px;z-index:99999;background:white"; document.body.append(target);
-    createApp({ render: () => h(ReportDocumentPreview, { ref: (value: unknown) => { fixture.handle = value as DocumentFixture["handle"]; }, source: remote, height: "100%", onLoaded: () => { fixture.loaded++; } }) }).mount(target);
+    createApp({ render: () => h(ReportDocumentPreview, {
+      ref: (value: unknown) => { fixture.handle = value as DocumentFixture["handle"]; }, source: remote, height: "100%", onLoaded: () => { fixture.loaded++; },
+      onExported: () => { fixture.exportsReady++; if (fixture.cancelOnExported) queueMicrotask(() => fixture.handle.cancel()); }
+    }) }).mount(target);
   }, { vueEntry: `/@fs${fileURLToPath(new URL("../packages/mach-report/src/vue/index.ts", import.meta.url))}`, pdfEntry: `/@fs${fileURLToPath(new URL("../packages/mach-report/src/pdf.ts", import.meta.url))}` });
   const root = page.locator("#document-preview-fixture");
   await expect(root.locator(".mr-page")).toContainText("Record 1"); await expect(root.locator(".mrp-pageinfo")).toHaveText("1 / 50");
@@ -66,9 +74,16 @@ test("remote document navigation stays bounded and exports every pinned page", a
   await expect(root.locator(".mr-page")).toContainText("Record 25");
   await expect(viewport).toBeFocused();
   expect(await page.evaluate(() => window.__documentFixture.calls)).toEqual([0, 49, 24, 24, 24]);
+  await page.evaluate(() => { window.__documentFixture.cancelOnExported = true; });
+  await exportTrigger.click(); await pdfOption.click();
+  await expect.poll(() => page.evaluate(() => window.__documentFixture.exportsReady)).toBe(1);
+  await expect(root.locator(".mrp-document")).toHaveAttribute("aria-busy", "false");
+  expect(await page.evaluate(() => window.__documentFixture.downloadsStarted)).toBe(0);
+  await page.evaluate(() => { window.__documentFixture.cancelOnExported = false; });
   await exportTrigger.click(); const downloadPending = page.waitForEvent("download");
   await pdfOption.click(); const downloaded = await downloadPending;
   const saved = info.outputPath("complete-document.pdf"); await downloaded.saveAs(saved); const pdf = await PDFDocument.load(readFileSync(saved));
   expect(pdf.getPageCount()).toBe(50); expect(pdf.getPage(49).getWidth()).toBeCloseTo(80 * 72 / 25.4, 4);
+  expect(await page.evaluate(() => window.__documentFixture.downloadsStarted)).toBe(1);
   await root.screenshot({ path: info.outputPath("document-preview.png") }); expect(errors).toEqual([]);
 });

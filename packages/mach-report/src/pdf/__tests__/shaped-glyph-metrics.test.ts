@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { readFileSync, writeFileSync } from "node:fs";
 import fontkit from "@pdf-lib/fontkit";
-import { describe, expect, it } from "vitest";
-import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from "pdf-lib";
+import { describe, expect, it, vi } from "vitest";
+import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFRawStream } from "pdf-lib";
 import { renderPlanToPdf } from "../render-pdf";
 import type { RenderPlan } from "../../schema/render-plan";
 
@@ -35,6 +35,31 @@ function content(document: PDFDocument): string {
   return Array.from({ length: array.size() }, (_, index) => document.context.lookup(array.get(index))).filter((stream): stream is PDFRawStream => stream instanceof PDFRawStream).map(stream => new TextDecoder().decode(decodePDFRawStream(stream).decode())).join("\n");
 }
 describe("embedded shaped glyph widths and Unicode", () => {
+  it.each([1.25, -0.5])("preserves OpenType substitutions, positions and Unicode at %s pt tracking", async spacing => {
+    const input = plan(), component = input.pages[0]!.components[1]!;
+    component.style = { letterSpacing: spacing, fontSize: 14, align: "right", underline: true };
+    input.pages[0]!.components = [component];
+    const result = await renderPlanToPdf(input, { customFontBytes: font, fidelity: "strict" });
+    expect(result.diagnostics).toEqual([]);
+    const pdf = await PDFDocument.load(result.bytes), stream = content(pdf);
+    const dictionaries = pdf.getPage(0).node.Resources()!.lookup(PDFName.of("Font"), PDFDict);
+    expect(dictionaries.keys()).toHaveLength(1);
+    const dictionary = dictionaries.lookup(dictionaries.keys()[0]!, PDFDict), mapping = unicode(pdf, dictionary);
+    const face = fontkit.create(font), run = face.layout("S316LS"), scale = 14 / face.unitsPerEm;
+    const drawn = [...stream.matchAll(/1 0 0 1 ([\d.e-]+) ([\d.e-]+) Tm\s+<([\da-f]{4})> Tj/gi)];
+    const ids = drawn.map(match => Number.parseInt(match[3]!, 16));
+    expect(ids).toEqual(run.glyphs.map(glyph => glyph.id));
+    expect(ids.map(id => mapping.get(id)).join("")).toBe("S316LS");
+    expect(stream).toContain(`/ActualText ${PDFHexString.fromText("S316LS")}`);
+    const total = run.advanceWidth * scale + (run.glyphs.length - 1) * spacing;
+    const start = 76 * 72 / 25.4 - total;
+    let pen = 0;
+    for (const [index, position] of run.positions.entries()) {
+      expect(Number(drawn[index]![1])).toBeCloseTo(start + (pen + position.xOffset) * scale + index * spacing, 8);
+      pen += position.xAdvance;
+    }
+  });
+
   it("includes substituted digits in W and ToUnicode, keeping right aligned text inside its box", async () => {
     const face = fontkit.create(font), unicodeIds = new Set(face.characterSet.map(point => face.glyphForCodePoint(point).id));
     const alternateDigits = face.layout("S316LS").glyphs.filter(glyph => !unicodeIds.has(glyph.id));
@@ -74,5 +99,46 @@ describe("embedded shaped glyph widths and Unicode", () => {
       const dictionary = dictionaries.lookup(key, PDFDict), advances = widths(dictionary), mapping = unicode(pdf, dictionary);
       for (const glyph of runs[index]!.glyphs) { expect(advances.get(glyph.id)).toBe(glyph.advanceWidth); expect(mapping.get(glyph.id)).toBe(String.fromCodePoint(...glyph.codePoints)); }
     }
+  });
+
+  it("shapes each default-spacing line only once across width, validation and drawing", async () => {
+    const input = plan();
+    const regular = input.pages[0]!.components[1]!;
+    input.pages[0]!.components = [regular,
+      { ...regular, text: "S316S", topMm: 25, style: { bold: true, fontSize: 11, align: "center" } },
+      { ...regular, topMm: 35, style: { fontSize: 8, align: "right", letterSpacing: 0 } }];
+    const create = fontkit.create;
+    const calls: { family: string | null; text: string }[] = [];
+    let subsetCalls = 0;
+    const spy = vi.spyOn(fontkit, "create").mockImplementation((bytes, name) => {
+      const face = create(bytes, name), layout = face.layout, subset = face.createSubset;
+      face.layout = function (...args) {
+        calls.push({ family: face.postscriptName, text: args[0] });
+        return layout.apply(this, args);
+      };
+      face.createSubset = function () { subsetCalls++; return subset.call(this); };
+      return face;
+    });
+    try {
+      const options = { customFontFaces: { regular: font, bold: ttf }, fidelity: "strict" as const };
+      const result = await renderPlanToPdf(input, options);
+      const [first, second, third] = calls;
+      expect(calls).toHaveLength(3);
+      expect(calls.map(({ text }) => text)).toEqual(["S316LS", "S316S", "S316LS"]);
+      expect(first!.family).not.toBeNull();
+      expect(first!.family).toBe(third!.family);
+      expect(first!.family).not.toBe(second!.family);
+      expect(subsetCalls).toBe(0);
+      expect(result.diagnostics).toEqual([]);
+      expect([...content(await PDFDocument.load(result.bytes)).matchAll(/<([0-9a-f]+)> Tj/gi)]).toHaveLength(3);
+
+      calls.length = 0;
+      input.pages[0]!.components.push({ ...regular, text: "\u{10ffff}", topMm: 45 });
+      await expect(renderPlanToPdf(input, options)).rejects.toMatchObject({
+        code: "output-fidelity",
+        diagnostics: [{ code: "unsupported-text", pageIndex: 0, componentIndex: 3 }]
+      });
+      expect(calls.map(({ text }) => text)).toEqual(["S316LS", "S316S", "S316LS"]);
+    } finally { spy.mockRestore(); }
   });
 });

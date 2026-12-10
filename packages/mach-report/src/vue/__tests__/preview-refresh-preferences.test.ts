@@ -160,6 +160,53 @@ describe("retained refresh and host-scoped view preferences", () => {
     expect(retry).toHaveBeenCalledTimes(2); expect(controller.state!.stale).toBe(true);
   });
 
+  it("ignores an old host retry rejection after a successful replacement", async () => {
+    const pending = deferred<void>();
+    const retry = vi.fn(() => pending.promise);
+    const { wrapper, controller } = create({ refresh: { retainPrevious: true, key: "v1", stale: true, retry } });
+    await rendered(wrapper, "initial");
+    await wrapper.find(".mrp-stale-snapshot .mrp-retry").trigger("click");
+    expect(retry).toHaveBeenCalledOnce();
+
+    await wrapper.setProps({ refresh: { retainPrevious: true, key: "v2", stale: false }, fetcher: async () => plan("replacement") });
+    await rendered(wrapper, "replacement");
+    pending.reject(new Error("original host query failed"));
+    await flushPromises();
+
+    expect(controller.state).toMatchObject({ stale: false, canExport: true, error: null });
+    expect(wrapper.emitted("error")).toBeUndefined();
+  });
+
+  it("enables a retry with new ownership and keeps its deduplication through host pending changes", async () => {
+    const original = deferred<void>(), replacement = deferred<void>();
+    const oldRetry = vi.fn(() => original.promise), retry = vi.fn(() => replacement.promise);
+    const { wrapper, controller } = create({ refresh: { retainPrevious: true, stale: true, retry: oldRetry } });
+    await rendered(wrapper, "initial");
+    const button = () => wrapper.find(".mrp-stale-snapshot .mrp-retry");
+    await button().trigger("click");
+    expect(oldRetry).toHaveBeenCalledOnce();
+
+    const refresh = { retainPrevious: true, stale: true, retry };
+    await wrapper.setProps({ refresh });
+    expect(button().attributes("disabled")).toBeUndefined();
+    await button().trigger("click");
+    expect(retry).toHaveBeenCalledOnce();
+    await wrapper.setProps({ refresh: { ...refresh, pending: true } });
+    expect(button().exists()).toBe(false);
+    await wrapper.setProps({ refresh: { ...refresh, pending: false } });
+    expect(button().attributes("disabled")).toBeDefined();
+
+    original.reject(new Error("obsolete retry"));
+    await flushPromises();
+    expect(wrapper.emitted("error")).toBeUndefined();
+    expect(button().attributes("disabled")).toBeDefined();
+    replacement.reject(new Error("current retry"));
+    await flushPromises();
+    expect(controller.state!.error?.message).toBe("current retry");
+    expect(wrapper.emitted("error")).toHaveLength(1);
+    expect(button().attributes("disabled")).toBeUndefined();
+  });
+
   it("keeps internal reload as the retry path for SDK-owned failures even when a host retry exists", async () => {
     const retry = vi.fn();
     const fetcher = vi.fn<PlanFetcher>().mockResolvedValueOnce(plan("original")).mockRejectedValueOnce(new Error("sdk query failed")).mockResolvedValueOnce(plan("recovered"));

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { effectScope, shallowRef, type EffectScope } from "vue";
 import { renderPage, type RenderPlan } from "../../index";
-import { clearHighlights, findSearchHighlight, highlightTextNodes } from "../composables/useHighlight";
+import { clearHighlights, findSearchHighlight, highlightTextNodes, setSearchHighlightCurrent } from "../composables/useHighlight";
 import { useReportSearch } from "../composables/useReportSearch";
 import { scanTextMatches } from "../composables/text-matches";
 
@@ -54,6 +54,44 @@ describe("case-insensitive source ranges", () => {
 });
 
 describe("Unicode search navigation and DOM agreement", () => {
+  it("finds contiguous copy across styled runs as a single occurrence without crossing paragraphs or cells", async () => {
+    vi.useFakeTimers();
+    const richParagraphs = [
+      { segments: [{ text: "炉批A019 | 炉", style: { bold: true } }, { text: "批A", style: { italic: true } }, { kind: "field" as const, field: "019" }] },
+      { segments: [{ text: "炉批" }] },
+      { segments: [{ text: "A019" }] }
+    ];
+    const plan: RenderPlan = { schemaVersion: "rich-search", pages: [{ pageWidthMm: 100, pageHeightMm: 100, components: [{
+      kind: "rect", leftMm: 0, topMm: 0, widthMm: 95, heightMm: 30,
+      grid: { cells: [[{ richParagraphs }], [{ text: "炉批" }, { text: "A019" }]] }
+    }] }] };
+    const scope = effectScope(); scopes.push(scope);
+    const search = scope.run(() => useReportSearch({ plan: shallowRef(plan), gotoPage: vi.fn(), debounceMs: 0, highlight: highlightTextNodes, clearHighlights }))!;
+    const page = renderPage(plan.pages[0]!, 96, {}, document);
+    const original = page.innerHTML;
+    const query = "炉批a019";
+    search.onInput(query); await vi.runAllTimersAsync();
+    expect(search.matchCount.value).toBe(2);
+    expect(highlightTextNodes(page, query)).toBe(2);
+    expect(highlightTextNodes(page, query)).toBe(0);
+    expect([...page.querySelectorAll("mark")].map(mark => mark.textContent)).toEqual(["炉批A019", "炉", "批A", "019"]);
+    expect(findSearchHighlight(page, search.activeMatch.value!.target, 0)?.textContent).toBe("炉批A019");
+
+    search.onNav(1);
+    expect(search.activeMatch.value?.target).toEqual({ componentIndex: 0, rowIndex: 0, columnIndex: 0, occurrence: 1 });
+    const anchor = findSearchHighlight(page, search.activeMatch.value!.target, 1)!;
+    expect(anchor.textContent).toBe("炉");
+    expect(anchor.parentElement?.style.fontWeight).toBe("700");
+    expect(page.querySelector<HTMLElement>("mark.mrp-hit-continuation")?.parentElement?.style.fontStyle).toBe("italic");
+    setSearchHighlightCurrent(anchor, true);
+    expect(page.querySelectorAll('[aria-current="true"]')).toHaveLength(1);
+    expect(page.querySelectorAll("mark.mrp-hit-continuation-current")).toHaveLength(2);
+    setSearchHighlightCurrent(anchor, false);
+    expect(page.querySelector("mark.mrp-hit-continuation-current")).toBeNull();
+    clearHighlights(page);
+    expect(page.innerHTML).toBe(original);
+  });
+
   it("counts and navigates every real mark across pages and repeated cell text", async () => {
     vi.useFakeTimers();
     const base = { kind: "rect" as const, leftMm: 0, topMm: 0, widthMm: 80, heightMm: 10 };

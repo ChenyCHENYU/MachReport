@@ -4,8 +4,7 @@ import {
   renderPage as renderPageToDom,
   renderPlanToImages
 } from "@agile-team/mach-report";
-import { waitForOutput } from "../../output/progress";
-import { assertOutputActive, notifyOutputProgress, observeOutput } from "../../output/progress";
+import { assertOutputActive, notifyOutputProgress, observeOutput, waitForOutput } from "../../output/progress";
 import { createOutputRun, type OutputRun } from "./output-task";
 import type { ReportPreviewTask } from "../guards";
 import type { PdfExporter } from "../pdf-exporter";
@@ -13,6 +12,7 @@ import type { XlsxRenderOptions } from "../../xlsx/render-xlsx";
 import type { PreviewEncoding } from "./usePreviewEncoding";
 import { preparePrintResources, printResourceMessage } from "../print-resources";
 import { printCalibration, snapshotPrintOptions, type ReportPrintOptions, type ReportPrintMessages } from "../print-options";
+import { rethrowOutputModuleLoadFailure } from "./output-failure";
 
 /**
  * 打印 / 导出 / PDF 窗口。
@@ -171,6 +171,23 @@ export function usePrintExport(
     onDiagnostic?: (entry: OutputDiagnostic) => void;
   }
 ) {
+  return createPrintExporter(plan, hooks, (message, code) => hooks.onError(message, code));
+}
+
+export type PreviewOutputOperation = "pdf" | "xlsx" | "png" | "html" | "word" | "print" | "pdf-window";
+type OutputErrorObserver = (message: string, code?: string, cause?: unknown, operation?: PreviewOutputOperation) => void;
+type OutputHooks = Omit<Parameters<typeof usePrintExport>[1], "onError">;
+
+/** Preview uses the same exporter while keeping original causes private to its feedback controller. */
+export function usePreviewPrintExport(plan: Ref<RenderPlan | null>, hooks: OutputHooks & { onError: OutputErrorObserver }) {
+  return createPrintExporter(plan, hooks, hooks.onError);
+}
+
+function createPrintExporter(
+  plan: Ref<RenderPlan | null>,
+  hooks: OutputHooks,
+  onError: OutputErrorObserver
+) {
   let printFrame: HTMLIFrameElement | null = null;
   /** 打印进行中标记：重入直接忽略（防连点产生多个打印iframe） */
   let printing = false;
@@ -291,7 +308,7 @@ export function usePrintExport(
     const generation = outputGeneration;
     const active = (success: boolean) => success && !disposed && generation === outputGeneration;
     const failed = (error: unknown) => {
-      if (!disposed && generation === outputGeneration) hooks.onError(error instanceof Error ? error.message : "报表修改尚未完成", "export");
+      if (!disposed && generation === outputGeneration) onError(error instanceof Error ? error.message : "报表修改尚未完成", "export", error);
       return false;
     };
     try {
@@ -307,7 +324,7 @@ export function usePrintExport(
   function failPrint(error: unknown, p: RenderPlan, epoch: number, run: OutputRun, frame: HTMLIFrameElement): void {
     run.finish(run.controller.signal.aborted ? "cancelled" : "failed");
     if (frame === printFrame) releasePrintFrame();
-    if (isActive(p, epoch) && !run.controller.signal.aborted) hooks.onError(printResourceMessage(error, hooks.getPrintMessages?.()), "print");
+    if (isActive(p, epoch) && !run.controller.signal.aborted) onError(printResourceMessage(error, hooks.getPrintMessages?.()), "print", error, "print");
   }
   async function printPrepared(): Promise<void> {
     if (printing) return;
@@ -364,6 +381,10 @@ export function usePrintExport(
     return promise;
   }
 
+  function reportExportError(error: unknown, message: string, code: "export" | "pdf", operation?: PreviewOutputOperation): void {
+    onError(error instanceof Error ? `${message}: ${error.message}` : message, code, error, operation);
+  }
+
   async function exportPdf(): Promise<void> {
     const p = plan.value;
     if (disposed || !p || p.pages.length === 0) return;
@@ -378,7 +399,7 @@ export function usePrintExport(
         downloadForRun(p, epoch, run, new Blob([bytes as unknown as globalThis.BlobPart], { type: "application/pdf" }), "mach-report.pdf");
       } catch (error) {
         busyTasks.get(token)?.run.finish("failed");
-        if (isActive(p, epoch)) hooks.onError(error instanceof Error ? `PDF 导出失败: ${error.message}` : "PDF 导出失败", "pdf");
+        if (isActive(p, epoch)) reportExportError(error, "PDF 导出失败", "pdf", "pdf");
       } finally {
         endBusy(token);
         if (pdfDownloadInFlight?.token === token) pdfDownloadInFlight = null;
@@ -393,7 +414,12 @@ export function usePrintExport(
     if (disposed || !p || p.pages.length === 0) return;
     const epoch = planEpoch;
     if (xlsxInFlight?.plan === p && xlsxInFlight.epoch === epoch) return xlsxInFlight.promise;
-    const xlsxOptions = { ...hooks.getXlsxOptions?.() };
+    let xlsxOptions: XlsxRenderOptions;
+    try { xlsxOptions = { ...hooks.getXlsxOptions?.() }; }
+    catch (error) {
+      if (isActive(p, epoch)) reportExportError(error, "Excel 导出失败", "export", "xlsx");
+      return;
+    }
     const token = beginBusy(p, epoch, "Excel");
     const promise = (async () => {
       try {
@@ -401,7 +427,7 @@ export function usePrintExport(
         const run = busyTasks.get(token)!.run;
         const options = taskOptions(p, epoch, run);
         const encoded = hooks.encoding ? hooks.encoding.xlsx(p, xlsxOptions, options)
-          : import("@agile-team/mach-report/xlsx").then(async ({ renderPlanToXlsx }) => {
+          : import("@agile-team/mach-report/xlsx").catch(rethrowOutputModuleLoadFailure).then(async ({ renderPlanToXlsx }) => {
             assertOutputActive(run.controller.signal);
             const result = await renderPlanToXlsx(p, { ...xlsxOptions, ...options });
             return { buffer: new Uint8Array(result.buffer), warnings: result.warnings, notes: result.notes };
@@ -416,7 +442,7 @@ export function usePrintExport(
         }), "mach-report.xlsx");
       } catch (error) {
         busyTasks.get(token)?.run.finish("failed");
-        if (isActive(p, epoch)) hooks.onError(error instanceof Error ? `Excel 导出失败: ${error.message}` : "Excel 导出失败", "export");
+        if (isActive(p, epoch)) reportExportError(error, "Excel 导出失败", "export", "xlsx");
       } finally {
         endBusy(token);
         if (xlsxInFlight?.token === token) xlsxInFlight = null;
@@ -446,10 +472,7 @@ export function usePrintExport(
         });
       } catch (error) {
         busyTasks.get(token)?.run.finish("failed");
-        if (isActive(p, epoch)) hooks.onError(
-          error instanceof Error ? `图片导出失败: ${error.message}` : "图片导出失败",
-          "export"
-        );
+        if (isActive(p, epoch)) reportExportError(error, "图片导出失败", "export", "png");
       } finally {
         endBusy(token);
         if (imageInFlight?.token === token) imageInFlight = null;
@@ -476,7 +499,7 @@ export function usePrintExport(
       downloadForRun(p, epoch, run, new Blob([html], { type: format === "word" ? "application/msword;charset=utf-8" : "text/html;charset=utf-8" }), format === "word" ? "mach-report.doc" : "mach-report.html");
     } catch (error) {
       run.finish("failed");
-      if (isActive(p, epoch)) hooks.onError(error instanceof Error ? `导出失败: ${error.message}` : "导出失败", "export");
+      if (isActive(p, epoch)) reportExportError(error, "导出失败", "export", format);
     } finally { endBusy(token); }
   }
 
@@ -518,7 +541,7 @@ export function usePrintExport(
       return;
     }
     if (format !== "html") {
-      hooks.onError(`不支持的导出格式：${format}`, "export");
+      onError(`不支持的导出格式：${format}`, "export");
       return;
     }
     await exportMarkup("html");
@@ -553,15 +576,17 @@ export function usePrintExport(
       busyTasks.get(token)?.run.finish("failed");
       w.close();
       pendingWindows.delete(w);
-      if (isActive(p, epoch)) hooks.onError(error instanceof Error ? `PDF 预览失败: ${error.message}` : "PDF 预览失败", "pdf");
+      if (isActive(p, epoch)) reportExportError(error, "PDF 预览失败", "pdf", "pdf-window");
     }).finally(() => endBusy(token));
   }
 
   function openPdfWindow(): void {
     if (disposed || !plan.value?.pages.length) return;
     // Preserve the original user gesture even when committing input and recalculating takes time.
-    const window = globalThis.window.open("", "_blank");
-    if (!window) { hooks.onError("浏览器拦截了弹窗，请允许弹窗后重试", "pdf"); return; }
+    let window: Window | null;
+    try { window = globalThis.window.open("", "_blank"); }
+    catch (error) { reportExportError(error, "PDF 预览失败", "pdf"); return; }
+    if (!window) { onError("浏览器拦截了弹窗，请允许弹窗后重试", "pdf"); return; }
     const readiness = outputReady();
     if (typeof readiness === "boolean") { if (readiness) fillPdfWindow(window); else window.close(); return; }
     preparingWindows.add(window);

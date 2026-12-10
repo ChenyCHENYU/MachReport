@@ -36,6 +36,6 @@ export { preparePrintResources, ReportPrintResourceError } from "./print-resourc
 export type { ReportCellSelection, ReportFieldTarget } from "./composables/useCellSelection";
 export { usePageWindow } from "./composables/usePageWindow";
 export * from "./composables/useZoom";
-export * from "./composables/usePrintExport";
+export { buildPrintDocument, printPlans, buildWordHtml, usePrintExport } from "./composables/usePrintExport";
 export { default as ReportExportMenu } from "./ReportExportMenu.vue";
 export { default as ReportTaskStatus } from "./ReportTaskStatus.vue";

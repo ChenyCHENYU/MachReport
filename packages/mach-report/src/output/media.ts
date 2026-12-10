@@ -91,6 +91,8 @@ export function createImageMediaInspector(options: ImageMediaOptions = {}): (dat
   const limits = optionsWithDefaults(options), cache = new Map<string, CheckedImageMedia>();
   let bytes = 0, pixels = 0;
   return data => {
+    // A validated immutable source can reuse its canonical entry without copying a large URI.
+    const exact = cache.get(data); if (exact) return exact;
     const key = data.replace(/^data:image\/(png|jpe?g);base64,/i, (_, type: string) => `data:image/${type.toLowerCase() === "png" ? "png" : "jpeg"};base64,`);
     const cached = cache.get(key); if (cached) return cached;
     if (cache.size >= limits.maxImages) return budget("唯一图片数量超过预算。");
@@ -99,4 +101,11 @@ export function createImageMediaInspector(options: ImageMediaOptions = {}): (dat
     bytes += image.bytes.length; pixels += image.width * image.height; cache.set(key, image);
     return image;
   };
+}
+
+/** Private handoff for an output that also owns image embedding. */
+export const outputImageInspector = Symbol("outputImageInspector");
+
+export function assetImageInspector(options: ImageMediaOptions & { [outputImageInspector]?: typeof createImageMediaInspector }) {
+  return (options[outputImageInspector] ?? createImageMediaInspector)(options);
 }

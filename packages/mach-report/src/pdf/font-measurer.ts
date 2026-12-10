@@ -1,5 +1,6 @@
 import fontkit from "@pdf-lib/fontkit";
 import { heuristicMeasurer, type TextMeasureOptions, type TextMeasurer } from "../layout/textwrap";
+import { glyphTrackingGaps } from "./positioned-text";
 
 export interface FontBytesMeasureOptions {
   regular: Uint8Array | ArrayBuffer;
@@ -51,8 +52,9 @@ export function createFontBytesMeasurer(options: FontBytesMeasureOptions): TextM
         return (options.fallback ?? heuristicMeasurer).measureMm(text, request);
       }
       const font = faceFor(fonts, request);
-      const advance = font.layout(text).positions.reduce((sum, position) => sum + position.xAdvance, 0);
-      const spacing = (request.letterSpacingPt ?? 0) * Math.max(0, Array.from(text).length - 1);
+      const { positions } = font.layout(text);
+      const advance = positions.reduce((sum, position) => sum + position.xAdvance, 0);
+      const spacing = request.letterSpacingPt ? request.letterSpacingPt * glyphTrackingGaps(positions) : 0;
       return ((advance / font.unitsPerEm) * request.fontSizePt + spacing) * 25.4 / 72;
     }
   };

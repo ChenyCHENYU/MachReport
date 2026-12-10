@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { Writable } from "node:stream";
-import { setImmediate as yieldToIo } from "node:timers/promises";
+import { setImmediate as yieldToIo, setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +113,59 @@ describe("Node streaming XLSX data writer", () => {
     const stream = new Writable({ write(_chunk, _encoding, callback) { callback(new Error("disk unavailable")); } });
     const rows = Array.from({ length: 300 }, (_, id) => ({ id }));
     await expect(writeRowsToXlsx(rows, { stream, columns: [{ key: "id" }], batchSize: 1 })).rejects.toThrow("disk unavailable");
+  });
+
+  it.each(["source", "drain", "finalize"])("rejects a silent destination close while waiting for %s", async (stage) => {
+    let notifyBlocked!: () => void;
+    const blocked = new Promise<void>(resolve => { notifyBlocked = resolve; });
+    const destination = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        if (stage === "drain") notifyBlocked();
+        else callback();
+      },
+      final(callback) {
+        if (stage === "finalize") notifyBlocked();
+        else callback();
+      }
+    });
+    const once = vi.spyOn(destination, "once");
+    const drainWaiters = () => once.mock.calls.filter(([event]) => event === "drain").map(([, listener]) => listener);
+    let reads = 0;
+    const returned = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const rows: AsyncIterable<{ id: number }> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          reads++;
+          if (stage === "source") { notifyBlocked(); return new Promise(() => {}); }
+          if (stage === "finalize" && reads > 1) return { done: true, value: undefined };
+          return { done: false, value: { id: reads } };
+        },
+        return: returned
+      })
+    };
+    const controller = new AbortController();
+    const outcome = writeRowsToXlsx(rows, { stream: destination, signal: controller.signal, columns: [{ key: "id" }], batchSize: 1 })
+      .then(() => "success", error => error as Error);
+    try {
+      await blocked;
+      if (stage === "drain") {
+        for (let turn = 0; turn < 10 && !drainWaiters().length; turn++) await yieldToIo();
+        expect(drainWaiters()).not.toHaveLength(0);
+      }
+      const readsAtClose = reads;
+      destination.destroy();
+      expect(await Promise.race([outcome, delay(500, "pending", { ref: false })])).toMatchObject({ code: "ERR_STREAM_PREMATURE_CLOSE" });
+      expect(destination.writableFinished).toBe(false);
+      expect(reads).toBe(readsAtClose);
+      expect(returned).toHaveBeenCalledExactlyOnceWith();
+      expect(drainWaiters().every(listener => !destination.listeners("drain").includes(listener))).toBe(true);
+    } finally {
+      controller.abort();
+      destination.destroy();
+      await outcome;
+      once.mockRestore();
+    }
   });
 
   it("a throwing upstream cleanup does not replace a row-budget failure", async () => {

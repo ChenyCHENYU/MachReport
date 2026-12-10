@@ -34,13 +34,18 @@ export function useTemplateWorkspace(
     pageIndex: canvasPage,
     active: canvasActive,
   } = canvas;
+  // Locks belong to the accepted component indices, never to replacement content.
+  function resetCanvasSelection(): void {
+    canvas.selection.value = undefined;
+    canvas.selections.value = [];
+    canvas.clearLocks();
+  }
   editor.connectHistoryView({
     read: () => ({ pageIndex: canvasPage.value, componentIndex: canvasSelection.value?.pageIndex === canvasPage.value ? canvasSelection.value.componentIndex : undefined, ...(canvas.selections.value.length > 1 ? { componentIndices: canvas.selections.value.map(item => item.componentIndex) } : {}), listIndex: selected.value, fieldIndex: activeIndex.value, section: section.value }),
+    reset: resetCanvasSelection,
     restore: (context) => {
       canvasPage.value = Math.max(0, Math.min(draft.value.template.pages.length - 1, context.pageIndex));
-      canvas.selection.value = undefined;
-      canvas.selections.value = [];
-      canvas.clearLocks();
+      resetCanvasSelection();
       for (const componentIndex of context.componentIndices ?? []) {
         if (draft.value.template.pages[canvasPage.value]?.components[componentIndex]) canvas.select({ pageIndex: canvasPage.value, componentIndex, additive: true });
       }
@@ -94,7 +99,7 @@ export function useTemplateWorkspace(
     if (listIndex >= 0 && listIndex !== selected.value && editor.isToolPending("rules") && !await editor.guardChanges()) return;
     if (signal.aborted) return;
     canvasPage.value = target.pageIndex;
-    canvas.selection.value = undefined; canvas.selections.value = []; canvas.clearLocks();
+    resetCanvasSelection();
     if (target.componentIndex !== undefined) canvas.select({ pageIndex: target.pageIndex, componentIndex: target.componentIndex });
     if (listIndex >= 0) selected.value = listIndex;
     if (target.fieldIndex !== undefined) inspector.activate(target.fieldIndex);

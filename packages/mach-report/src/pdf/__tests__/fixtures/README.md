@@ -14,3 +14,5 @@
 ```text
 炼钢报表 电炉日报 产量统计 中文测试 0123456789 English不锈钢生产晨会报表 原始数值 0.000 90.12%ASCII
 ```
+
+`rgb-logo.jpg` 是仓库既有 `xlsx-images.test.ts` 中由 Pillow 本地生成的 1×1 RGB JPEG，保留原始字节作为 PDF 媒体复用回归夹具；验证 JPG/JPEG MIME 别名只解码一次、原图无损嵌入。无外部图片或运行时生成工具依赖。

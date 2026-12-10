@@ -10,7 +10,10 @@ const SHAPE_KINDS = new Set(["line", "rect", "ellipse", "chart"]);
 function* gridCells(grid: PlanGrid, startRow: number): Generator<{ cell: GridCell | null | undefined; rowIndex: number; columnIndex: number; seekable: boolean }> {
   const columns = grid.colWidthsMm?.length ?? grid.cells.reduce((count, row) => Math.max(count, row?.length ?? 0), 1);
   const occupiedUntil = new Map<number, number>();
+  let lastSpanEnd = 0;
   for (let rowIndex = startRow; rowIndex < grid.cells.length; rowIndex++) {
+    // Once the last span expires, a lookup can safely resume at this row again.
+    if (occupiedUntil.size && rowIndex >= lastSpanEnd) occupiedUntil.clear();
     const row = grid.cells[rowIndex];
     let columnIndex = 0;
     for (const cell of row ?? []) {
@@ -19,14 +22,23 @@ function* gridCells(grid: PlanGrid, startRow: number): Generator<{ cell: GridCel
       const span = Math.max(1, Math.min(cell?.colSpan ?? 1, columns - columnIndex));
       // Restart only at a row boundary with no earlier rowspan state to reconstruct.
       const seekable = columnIndex === 0 && occupiedUntil.size === 0;
-      if ((cell?.rowSpan ?? 1) > 1) for (let column = columnIndex; column < columnIndex + span; column++) occupiedUntil.set(column, Math.max(occupiedUntil.get(column) ?? 0, rowIndex + cell!.rowSpan!));
+      const rowSpan = cell?.rowSpan ?? 1;
+      if (rowSpan > 1) {
+        const end = rowIndex + rowSpan;
+        lastSpanEnd = Math.max(lastSpanEnd, end);
+        for (let column = columnIndex; column < columnIndex + span; column++) occupiedUntil.set(column, Math.max(occupiedUntil.get(column) ?? 0, end));
+      }
       yield { cell, rowIndex, columnIndex, seekable };
       columnIndex += span;
     }
   }
 }
 function* richTextContent(paragraphs: NonNullable<PlanComponent["richParagraphs"]>): Generator<string> {
-  for (const paragraph of paragraphs) for (const segment of paragraph.segments ?? []) yield (segment.kind === "field" ? segment.field : segment.text) ?? "";
+  for (const paragraph of paragraphs) {
+    let text = "";
+    for (const segment of paragraph.segments ?? []) text += (segment.kind === "field" ? segment.field : segment.text) ?? "";
+    yield text;
+  }
 }
 function* gridContent(grid: PlanGrid, parent: PlanTextTarget, startRow = 0): Generator<TextWork> {
   for (const { cell, rowIndex, columnIndex, seekable } of gridCells(grid, startRow)) {

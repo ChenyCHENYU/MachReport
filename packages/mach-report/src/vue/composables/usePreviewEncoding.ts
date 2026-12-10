@@ -11,6 +11,7 @@ import type { PdfExporter } from "../pdf-exporter";
 import type { ReportPreviewDiagnostic } from "../guards";
 import { useReportExportExecution } from "./useReportExportExecution";
 import { MachReportError } from "../errors";
+import { rethrowOutputModuleLoadFailure } from "./output-failure";
 
 function previewDiagnostic(value: unknown): value is ReportPreviewDiagnostic {
   if (!value || typeof value !== "object") return false;
@@ -86,7 +87,7 @@ export function usePreviewEncoding(host: {
     return result.bytes;
   }
   async function localXlsx(input: ReportRuntimePreparedExportInput, configured: XlsxRenderOptions, task: PreviewEncodingTask): Promise<ReportRuntimeExportResult> {
-    const { renderPlanToXlsx } = await import("@agile-team/mach-report/xlsx");
+    const { renderPlanToXlsx } = await import("@agile-team/mach-report/xlsx").catch(rethrowOutputModuleLoadFailure);
     assertOutputActive(input.signal);
     const result = await renderPlanToXlsx(input.prepared.plan, { ...configured, ...input.xlsx, fidelity: input.fidelity, diagnosticLimit: input.diagnosticLimit, signal: input.signal,
       onProgress: (done, total) => { observeOutput(() => configured.onProgress?.(done, total)); task.onProgress?.(done, total); },

@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import fontkit from "@pdf-lib/fontkit";
 import { describe, expect, it, vi } from "vitest";
-import { PDFDocument, PDFPage } from "pdf-lib";
+import { decodePDFRawStream, PDFArray, PDFDocument, PDFPage, PDFRawStream } from "pdf-lib";
 import { createFontBytesMeasurer } from "../font-measurer";
 import { renderPlanToPdf } from "../render-pdf";
 import type { RenderPlan } from "../../schema/render-plan";
@@ -38,7 +38,7 @@ describe("font byte metrics", () => {
       expect(vertical!.start.y).not.toBe(vertical!.end.y);
     } finally { draw.mockRestore(); }
   });
-  it("matches actual font advance in Node and adds spacing only between Unicode code points", () => {
+  it("matches font advance and tracking for ordinary CJK glyphs", () => {
     const font = fontkit.create(bytes);
     const input = "炼钢日报";
     const advance = font.layout(input).positions.reduce((sum, position) => sum + position.xAdvance, 0);
@@ -57,17 +57,19 @@ describe("font byte metrics", () => {
   });
 
   it("PDF applies real character positions and explicit font faces without a false missing-face warning", async () => {
-    const draw = vi.spyOn(PDFPage.prototype, "drawText");
-    try {
-      const plan: RenderPlan = { schemaVersion: "metrics", pages: [{ pageWidthMm: 100, pageHeightMm: 100, components: [{
-        kind: "text", leftMm: 10, topMm: 10, widthMm: 60, heightMm: 15, text: "钢报",
-        style: { fontSize: 12, letterSpacing: 3, bold: true, italic: true }
-      }] }] };
-      const result = await renderPlanToPdf(plan, { customFontFaces: { regular: bytes, boldItalic: bytes }, measurer: createFontBytesMeasurer({ regular: bytes, boldItalic: bytes }) });
-      expect(result.pageErrors).toEqual([]);
-      expect(result.fidelityWarnings.some((warning) => warning.includes("字间距") || warning.includes("单个字面"))).toBe(false);
-      expect(draw.mock.calls.map(([text]) => text)).toEqual(["钢", "报"]);
-      expect(draw.mock.calls[1]![1]!.x! - draw.mock.calls[0]![1]!.x!).toBeCloseTo(15, 5);
-    } finally { draw.mockRestore(); }
+    const plan: RenderPlan = { schemaVersion: "metrics", pages: [{ pageWidthMm: 100, pageHeightMm: 100, components: [{
+      kind: "text", leftMm: 10, topMm: 10, widthMm: 60, heightMm: 15, text: "钢报",
+      style: { fontSize: 12, letterSpacing: 3, bold: true, italic: true }
+    }] }] };
+    const result = await renderPlanToPdf(plan, { customFontFaces: { regular: bytes, boldItalic: bytes }, measurer: createFontBytesMeasurer({ regular: bytes, boldItalic: bytes }) });
+    expect(result.pageErrors).toEqual([]);
+    expect(result.fidelityWarnings.some((warning) => warning.includes("字间距") || warning.includes("单个字面"))).toBe(false);
+    const pdf = await PDFDocument.load(result.bytes), streams = pdf.getPage(0).node.Contents() as PDFArray;
+    const content = Array.from({ length: streams.size() }, (_, index) => pdf.context.lookup(streams.get(index)))
+      .filter((stream): stream is PDFRawStream => stream instanceof PDFRawStream)
+      .map(stream => new TextDecoder().decode(decodePDFRawStream(stream).decode())).join("\n");
+    const glyphs = [...content.matchAll(/1 0 0 1 ([\d.e-]+) [\d.e-]+ Tm\s+<([\da-f]{4})> Tj/gi)];
+    expect(glyphs.map(glyph => Number.parseInt(glyph[2]!, 16))).toEqual(fontkit.create(bytes).layout("钢报").glyphs.map(glyph => glyph.id));
+    expect(Number(glyphs[1]![1]) - Number(glyphs[0]![1])).toBeCloseTo(15, 5);
   });
 });

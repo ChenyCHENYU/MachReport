@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFPage, PDFRawStream } from "pdf-lib";
+import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFFont, PDFName, PDFNumber, PDFPage, PDFRawStream } from "pdf-lib";
 import { renderPlanToPdf } from "../render-pdf";
 import { inspectOutputCapabilities } from "../../output/capabilities";
 import type { PlanComponent, RenderPlan } from "../../schema/render-plan";
@@ -16,6 +16,27 @@ function content(document: PDFDocument): string {
 }
 
 describe("PDF existing style fidelity", () => {
+  it("places a spaced standard-font line with the same pair kerning and linear width work", async () => {
+    const text = "AV To ".repeat(330) + "AV", spacing = -.25, size = 11, leftMm = 10, widthMm = 4800;
+    const draw = vi.spyOn(PDFPage.prototype, "drawText");
+    const measure = vi.spyOn(PDFFont.prototype, "widthOfTextAtSize");
+    try {
+      const input = plan([{ kind: "text", leftMm, topMm: 10, widthMm, heightMm: 15, lines: [text], style: { fontSize: size, letterSpacing: spacing, align: "right", underline: true } }]);
+      input.pages[0]!.pageWidthMm = 4900;
+      const result = await renderPlanToPdf(input, { fidelity: "strict" });
+      expect(result.diagnostics).toEqual([]);
+      expect(draw.mock.calls.map(([character]) => character).join("")).toBe(text);
+      expect(measure.mock.calls.reduce((sum, [value]) => sum + value.length, 0)).toBeLessThan(text.length * 5);
+      const font = draw.mock.calls[0]![1]!.font!;
+      const x = (leftMm + widthMm) * PT - font.widthOfTextAtSize(text, size) - (text.length - 1) * spacing;
+      for (const index of [0, 1, 2, 5, 1091, text.length - 1]) {
+        const prefix = font.widthOfTextAtSize(text.slice(0, index + 1), size) - font.widthOfTextAtSize(text[index]!, size);
+        expect(draw.mock.calls[index]![1]!.x).toBeCloseTo(x + prefix + index * spacing, 7);
+      }
+      expect(draw.mock.calls.at(-1)![1]!.x! + font.widthOfTextAtSize("V", size)).toBeCloseTo((leftMm + widthMm) * PT, 7);
+    } finally { measure.mockRestore(); draw.mockRestore(); }
+  });
+
   it.each([0, 30, 45, 90, -90, 180, 270])("rotates %s degrees clockwise about the component center, preserving actual text and opacity resources", async rotateDeg => {
     const input = plan([{ kind: "text", text: "Rotate", leftMm: 10, topMm: 20, widthMm: 30, heightMm: 10, style: { rotateDeg, opacity: .4, fontSize: 10 } }]);
     const output = await renderPlanToPdf(input, { fidelity: "strict" });

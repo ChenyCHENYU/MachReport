@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount, type VueWrapper } from "@vue/test-utils";
-import { createReportSource, createTableTemplate, type ReportCellEdit, type ReportProvider, type ReportQueryContext, type ReportSaveInput } from "@agile-team/mach-report";
+import { createReportSource, createTableTemplate, type ReportCellEdit, type ReportProvider, type ReportQueryContext, type ReportSaveInput, type ReportSaveResult } from "@agile-team/mach-report";
 import { createProviderEditing } from "../provider-editing";
 import { captureQueryContext, captureQuerySource, queryReportIndex } from "../query-context";
 import { queryPreviewPlan } from "../preview-query";
@@ -108,6 +108,37 @@ describe("provider persistence bound to accepted queries", () => {
     expect(await editing.save!(edit, operation(context()))).toMatchObject({ conflicts: [{ currentValue: 0, revision: 2, source: edit.source }] });
     await editing.save!(edit, operation(context()));
     expect(save.mock.calls[1]![0].expectedRevision).toBe("v1");
+  });
+  it("preserves a rejected Provider write when a diagnostics observer changes severity and its target", async () => {
+    const response: ReportSaveResult = { revision: "rejected", diagnostics: [{ code: "invalid", message: "Cannot save", severity: "error",
+      target: { datasetId: "detail", field: "qty", rowKey: "ROW" } }] };
+    const save = vi.fn<NonNullable<ReportProvider["save"]>>().mockResolvedValueOnce(response).mockResolvedValue({ revision: "saved" });
+    const editing = createProviderEditing({ query: () => ({ datasets: {} }), save }, { onDiagnostic(diagnostic) {
+      diagnostic.severity = "warning";
+      diagnostic.message = "Display warning";
+      diagnostic.target!.field = "other";
+    } });
+    const query = context();
+    await expect(editing.save!(edit, operation(query))).rejects.toMatchObject({ code: "edit", message: "Cannot save",
+      cause: { diagnostics: [{ severity: "error", target: { field: "qty" } }] } });
+    expect(response.diagnostics![0]).toMatchObject({ severity: "error", message: "Cannot save", target: { field: "qty" } });
+    await editing.save!(edit, operation(query));
+    expect(save.mock.calls[1]![0]).toMatchObject({ expectedRevision: "v1", sourceToken: "t1" });
+  });
+  it("preserves accepted metadata and conflicts before calling diagnostic observers", async () => {
+    const response: ReportSaveResult = { revision: "accepted", sourceToken: "accepted-token", conflicts: [],
+      diagnostics: [{ code: "review", message: "Show for review", severity: "warning" }] };
+    const save = vi.fn<NonNullable<ReportProvider["save"]>>().mockResolvedValueOnce(response).mockResolvedValue({ revision: "next" });
+    const editing = createProviderEditing({ query: () => ({ datasets: {} }), save }, { onDiagnostic(diagnostic) {
+      diagnostic.severity = "error";
+      response.revision = "observer-edited";
+      response.sourceToken = "observer-token";
+      response.conflicts!.push({ editIndex: 0, code: "stale", message: "Observer changed response" });
+    } });
+    const query = context();
+    await expect(editing.save!(edit, operation(query))).resolves.toMatchObject({ revision: "accepted", sourceToken: "accepted-token", conflicts: [] });
+    await editing.save!(edit, operation(query));
+    expect(save.mock.calls[1]![0]).toMatchObject({ expectedRevision: "accepted", sourceToken: "accepted-token" });
   });
   it.each([{}, [], new Date(), NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])("rejects malformed conflict currentValue %s", value => {
     expect(() => assertProviderSaveResult({ revision: "v2", conflicts: [{ editIndex: 0, code: "stale", message: "changed", currentValue: value }] }, 1)).toThrow("服务器可能已提交");

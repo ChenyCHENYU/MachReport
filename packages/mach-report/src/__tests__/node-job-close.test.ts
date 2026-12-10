@@ -45,10 +45,11 @@ describe("durable file store shutdown", () => {
   it("retains a lock-release failure for concurrent and later close callers", async () => {
     const directory = await fs.mkdtemp(path.join(tmpdir(), "report-close-error-"));
     const store = await openFileReportJobStore({ directory });
+    const writerLock = path.join(directory, ".writer-lock");
     const releaseError = Object.assign(new Error("lock release denied"), { code: "EACCES" });
     const unlink = fs.unlink.bind(fs);
     const observer = vi.spyOn(fs, "unlink").mockImplementation(async file => {
-      if (file === path.join(directory, ".writer-lock")) throw releaseError;
+      if (file === writerLock) throw releaseError;
       await unlink(file);
     });
     try {
@@ -58,7 +59,8 @@ describe("durable file store shutdown", () => {
       await expect(store.read(record.scope, record.id)).rejects.toMatchObject({ code: "closed" });
       expect(await fs.readdir(directory)).toContain(".writer-lock");
       await expect(openFileReportJobStore({ directory })).rejects.toMatchObject({ code: "conflict" });
-      expect(observer).toHaveBeenCalledTimes(1);
+      expect(observer.mock.calls.filter(([file]) => file === writerLock)).toHaveLength(1);
+      expect(await fs.readdir(directory)).toEqual([".writer-lock"]);
     } finally {
       observer.mockRestore();
       await fs.rm(directory, { recursive: true, force: true });

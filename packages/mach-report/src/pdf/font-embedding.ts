@@ -1,10 +1,12 @@
-import fontkit from "@pdf-lib/fontkit";
+import fontkit, { type Font, type GlyphRun } from "@pdf-lib/fontkit";
 import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFRef, type PDFFont } from "pdf-lib";
+import type { PositionedFontRun } from "./positioned-text";
 
 interface LayoutGlyph { id: number; advanceWidth: number; codePoints: number[] }
-interface LayoutFont { unitsPerEm: number; layout(text: string): { glyphs: LayoutGlyph[] } }
+type LayoutFont = Pick<Font, "unitsPerEm" | "layout">;
 interface UsedGlyph { width: number; unicode: string }
-interface RegisteredFont { face: LayoutFont; used: Map<number, UsedGlyph> }
+interface ActiveLayout { text: string; run?: GlyphRun }
+interface RegisteredFont { face: LayoutFont; used: Map<number, UsedGlyph>; activeLayout?: ActiveLayout }
 
 function isOpenType(bytes: Uint8Array): boolean { return bytes[0] === 0x4f && bytes[1] === 0x54 && bytes[2] === 0x54 && bytes[3] === 0x4f; }
 function unicodeHex(points: readonly number[]): string {
@@ -75,10 +77,13 @@ export function createPdfFontEmbedding(document: PDFDocument) {
       const face = fontkit.create(bytes, postscriptName);
       if (isOpenType(bytes)) face.cff = true;
       const entry: RegisteredFont = { face, used: new Map() }, original = face.layout;
-      // Observe the shaping already performed by pdf-lib: no extra per-line shaping pass.
+      // pdf-lib's encoding and width methods read the same default-feature run during a line draw.
       face.layout = function (this: typeof face, ...args: Parameters<typeof original>) {
+        const active = args.length <= 2 && args[1] === undefined && entry.activeLayout?.text === args[0] ? entry.activeLayout : undefined;
+        if (active?.run) return active.run;
         const run = original.apply(this, args);
         rememberGlyphs(entry, run.glyphs);
+        if (active) active.run = run;
         return run;
       };
       parsed.set(bytes, entry);
@@ -86,6 +91,18 @@ export function createPdfFontEmbedding(document: PDFDocument) {
     }
   });
   return {
+    reuseLineLayout(font: PDFFont, text: string, draw: () => void): void {
+      const entry = registered.get(font);
+      if (!entry) { draw(); return; }
+      const previous = entry.activeLayout;
+      entry.activeLayout = { text };
+      try { draw(); }
+      finally { entry.activeLayout = previous; }
+    },
+    position(font: PDFFont, text: string): PositionedFontRun | undefined {
+      const entry = registered.get(font);
+      if (entry) return { run: entry.face.layout(text), unitsPerEm: entry.face.unitsPerEm };
+    },
     async embed(bytes: Uint8Array | ArrayBuffer): Promise<PDFFont> {
       const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
       const font = await document.embedFont(input, { subset: false });

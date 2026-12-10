@@ -103,6 +103,11 @@ export interface MachReportMessages extends Partial<ReportDocumentMessages>, Par
   /** @deprecated 未被组件消费，将在下个大版本移除（保留仅为类型兼容） */
   errorPrefix: string;
   retry: string;
+  outputRetryHint?: string;
+  outputRetryLabel?: string;
+  outputReloadHint?: string;
+  outputReloadLabel?: string;
+  outputReloadSaveHint?: string;
   /** 可选新增文案，保留旧完整文案对象兼容。 */
   pdfFontUnavailable?: string;
   /** 搜索框占位文案 */
@@ -317,6 +322,11 @@ export const DEFAULT_MESSAGES: MachReportMessages = {
   empty: "暂无预览数据",
   errorPrefix: "",
   retry: "重试",
+  outputRetryHint: "导出暂时失败，请稍后重试。",
+  outputRetryLabel: "重试导出",
+  outputReloadHint: "导出组件加载失败，页面资源可能已更新。请保存更改后刷新页面。",
+  outputReloadLabel: "刷新页面",
+  outputReloadSaveHint: "请先保存或撤销报表修改。",
   pdfFontUnavailable: "PDF 字体尚未就绪，请联系管理员检查字体配置；预览及其它导出仍可使用。",
   searchPlaceholder: "搜索报表内容",
   matchInfo: "{cur}/{total}",

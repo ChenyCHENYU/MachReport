@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { MachReportHandle } from "../packages/mach-report/src/vue/controller";
 import type { ReportLocateEvent, ReportSearchSnapshot } from "../packages/mach-report/src/vue/search";
-import type { RenderPlan } from "../packages/mach-report/src/index";
+import type { GridCell, RenderPlan } from "../packages/mach-report/src/index";
 
 interface Located {
   event: ReportLocateEvent;
@@ -30,6 +30,13 @@ async function mountLocation(page: Page, standalone = false): Promise<void> {
     const { ReportPreview, useMachReport } = await import(reportUrl) as typeof import("../packages/mach-report/src/vue/index");
     const width = 24 * 35;
     const columns = Array.from({ length: 24 }, () => 35);
+    function cellContent(row: number, column: number): GridCell {
+      if (row === 5 && column === 20 || row === 110 && column === 22) return { richParagraphs: [{ segments: [{ text: "炉批", style: { bold: true } }, { text: "A019", style: { italic: true } }] }] };
+      if (row === 6 && column === 20) return { text: "炉批" };
+      if (row === 6 && column === 21) return { text: "A019" };
+      if (row === 111 && column === 22) return { richParagraphs: [{ segments: [{ text: "炉批" }] }, { segments: [{ text: "A019" }] }] };
+      return { text: row === 0 && column === 2 ? "needle · needle" : row === 0 && column === 20 || row === 119 && column === 23 ? "needle" : `${row}:${column}` };
+    }
     const plan: RenderPlan = standalone
       ? { schemaVersion: "fixture", pages: [{ layout: "wide", pageWidthMm: width + 20, pageHeightMm: 220, components: [{
         kind: "rect", leftMm: 10, topMm: 10, widthMm: width, heightMm: 200,
@@ -42,7 +49,7 @@ async function mountLocation(page: Page, standalone = false): Promise<void> {
           grid: { colWidthsMm: columns, cells: [columns.map((_, column) => ({ text: column === 2 ? "header-only" : `字段${column}` }))] } },
         ...Array.from({ length: 120 }, (_, row) => ({ kind: "rect" as const, leftMm: 10, topMm: 30 + row * 8 + (row >= 10 ? 12 : 0), widthMm: width, heightMm: 8,
           table: { id: "records", rowIndex: row, role: "body" as const, columnKeys: columns.map((_, column) => `c${column}`), source: { datasetId: "records", rowKey: `R${row + 1}` } },
-          grid: { colWidthsMm: columns, cells: [columns.map((_, column) => ({ text: row === 0 && column === 2 ? "needle · needle" : row === 0 && column === 20 || row === 119 && column === 23 ? "needle" : `${row}:${column}` }))] }
+          grid: { colWidthsMm: columns, cells: [columns.map((_, column) => cellContent(row, column))] }
         })),
         { kind: "text", leftMm: 10, topMm: 112, widthMm: 180, heightMm: 8, text: "same-page-note" }
       ] }, { layout: "wide", pageWidthMm: width + 20, pageHeightMm: 80, components: [
@@ -124,6 +131,35 @@ test("当前命中地址精确到同格 occurrence，完成事件仅在真实目
   await expect(root.locator("mark.mrp-hit-current")).toHaveCount(1);
   expect(await page.evaluate(() => (window as FixtureWindow).__searchLocation.located.length)).toBe(beforeZoom);
   await testInfo.attach("search-location-current.png", { body: await page.screenshot(), contentType: "image/png" });
+});
+
+test("跨样式富文本一次计数并定位宽表远端，连续单元格和分段文字保持独立", async ({ page }) => {
+  await mountLocation(page);
+  const root = page.locator("#search-location-fixture");
+  await root.getByRole("button", { name: "100%", exact: true }).click();
+  await root.getByRole("button", { name: "内容搜索", exact: true }).click();
+  const input = root.getByRole("textbox", { name: "内容搜索", exact: true });
+  await input.fill("炉批a019");
+
+  const addresses = [
+    { pageIndex: 0, componentIndex: 7, rowIndex: 0, columnIndex: 20, occurrence: 0 },
+    { pageIndex: 0, componentIndex: 112, rowIndex: 0, columnIndex: 22, occurrence: 0 }
+  ];
+  for (let index = 0; index < addresses.length; index++) {
+    if (index) await input.press("Enter");
+    await expect(root.locator(".mrp-search-count")).toHaveText(`${index + 1}/2`);
+    const anchor = root.locator("mark.mrp-hit-current");
+    const continuation = root.locator("mark.mrp-hit-continuation-current");
+    await expect(anchor).toHaveText("炉批");
+    await expect(anchor).toHaveAttribute("aria-current", "true");
+    await expect(continuation).toHaveText("A019");
+    expect(await anchor.evaluate(element => getComputedStyle(element).fontWeight)).toBe("700");
+    expect(await continuation.evaluate(element => getComputedStyle(element).fontStyle)).toBe("italic");
+    await expect.poll(() => page.evaluate(() => (window as FixtureWindow).__searchLocation.located.map(item => item.event.address))).toEqual(addresses.slice(0, index + 1));
+    expect(await root.locator("td").count()).toBeLessThan(1200);
+  }
+  await input.fill("");
+  await expect(root.locator("mark.mrp-hit")).toHaveCount(0);
 });
 
 test("非表格、表头定位和清空/换单据保持当前地址与事件一致且没有过期结果", async ({ page }) => {

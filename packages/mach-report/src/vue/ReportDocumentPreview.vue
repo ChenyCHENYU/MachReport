@@ -99,19 +99,24 @@ async function exportDocument(format: "pdf" | "xlsx"): Promise<ReportRuntimeExpo
     const result = await waitForOutput(source.export({ version: pinned.version, format, signal: controller.signal }), controller.signal);
     assertOutputActive(controller.signal); assertReportExportResult(result, format);
     if (source !== props.source || manifest.value?.version !== pinned.version || result.stats.pages !== pinned.pageCount) throw new MachReportError("export", "完整文档导出的版本或页数不一致");
-    emit("exported", result); return result;
+    emit("exported", result);
+    assertOutputActive(controller.signal);
+    return result;
   } finally { if (exportController === controller) { exporting.value = false; exportController = undefined; } }
 }
 async function download(format: string): Promise<void> {
   if (format !== "pdf" && format !== "xlsx") return;
   const generation = sequence, source = props.source;
+  const isCurrent = () => generation === sequence && source === props.source;
   try {
     const result = await exportDocument(format);
+    // The exported listener can cancel or replace the preview before the file is handed off.
+    if (!isCurrent()) return;
     const blob = new Blob([Uint8Array.from(result.bytes).buffer], { type: result.contentType });
     const url = URL.createObjectURL(blob), anchor = document.createElement("a");
     anchor.href = url; anchor.download = `report.${format}`; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 10_000);
   } catch (cause) {
-    if (generation !== sequence || source !== props.source || cause && typeof cause === "object" && "name" in cause && cause.name === "AbortError") return;
+    if (!isCurrent() || cause && typeof cause === "object" && "name" in cause && cause.name === "AbortError") return;
     reportError(cause);
   }
 }

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -78,6 +78,71 @@ describe("durable report jobs", () => {
     expect((await running)?.status).toBe("completed");
     expect(a.active).toBe(0);
     await Promise.all([a.close(), b.close()]);
+  });
+
+  it("starts a new lease after a slow candidate scan completes", async () => {
+    const original = createMemoryReportJobStore();
+    let now = 1000;
+    const store: typeof original = { ...original, async candidates(...args) {
+      const records = await original.candidates(...args);
+      now = 1101;
+      return records;
+    } };
+    const handler = vi.fn(async () => (await original.read(request.scope, request.id))?.lease?.expiresAt ?? 0);
+    const service = createReportJobService({ store, now: () => now, leaseMs: 100, heartbeatMs: 30, handlers: { xlsx: handler } });
+    await service.submit(request);
+    await expect(service.runNext("slow-scan")).resolves.toMatchObject({ status: "completed", result: 1201 });
+    expect(handler).toHaveBeenCalledOnce();
+    await service.close();
+  });
+
+  it("does not dispatch a claim whose CAS returns after another worker has completed it", async () => {
+    const original = createMemoryReportJobStore();
+    let now = 1000;
+    const settings = { now: () => now, leaseMs: 100, heartbeatMs: 30 };
+    const replacement = createReportJobService({ ...settings, store: original, handlers: { xlsx: () => "replacement" } });
+    const store: typeof original = { ...original, async compareAndSwap(...args) {
+      const saved = await original.compareAndSwap(...args);
+      if (saved && args[3].lease?.owner === "delayed-worker") {
+        now = 1101;
+        await expect(replacement.runNext("replacement-worker")).resolves.toMatchObject({ status: "completed", attempt: 2 });
+      }
+      return saved;
+    } };
+    const handler = vi.fn(() => "expired");
+    const service = createReportJobService({ ...settings, store, handlers: { xlsx: handler } });
+    await service.submit(request);
+    await expect(service.runNext("delayed-worker")).rejects.toMatchObject({ code: "lease" });
+    expect(handler).not.toHaveBeenCalled();
+    expect(service.active).toBe(0);
+    expect(await original.read(request.scope, request.id)).toMatchObject({ status: "completed", result: "replacement" });
+    await Promise.all([service.close(), replacement.close()]);
+  });
+
+  it.each([false, true])("reconciles the first heartbeat after a slow CAS acknowledgement (cancel=%s)", async (cancel) => {
+    const original = createMemoryReportJobStore();
+    let now = 1000;
+    const settings = { now: () => now, leaseMs: 100, heartbeatMs: 30 };
+    const observer = createReportJobService({ ...settings, store: original, handlers: {} });
+    const renewed: number[] = [];
+    const store: typeof original = { ...original, async compareAndSwap(...args) {
+      const saved = await original.compareAndSwap(...args);
+      const next = args[3];
+      if (saved && next.lease?.owner === "delayed-worker") {
+        if (next.revision === 2) {
+          now = 1090;
+          if (cancel) await observer.cancel(request.scope, request.id);
+        } else renewed.push(next.lease.expiresAt);
+      }
+      return saved;
+    } };
+    const handler = vi.fn(() => "artifact");
+    const service = createReportJobService({ ...settings, store, handlers: { xlsx: handler } });
+    await service.submit(request);
+    await expect(service.runNext("delayed-worker")).resolves.toMatchObject({ status: cancel ? "cancelled" : "completed" });
+    expect(handler).toHaveBeenCalledTimes(cancel ? 0 : 1);
+    expect(renewed).toEqual(cancel ? [] : [1190]);
+    await Promise.all([service.close(), observer.close()]);
   });
 
   it("persists running cancellation and never records late successful handler data", async () => {
@@ -418,6 +483,57 @@ describe("durable report jobs", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ["before removing the writer", [".writer-lock", ".writer-lock.recovery", ".writer-lock.recovery.2"]],
+    ["after removing the writer", [".writer-lock.recovery"]],
+    ["after removing the first recovery lock", [".writer-lock", ".writer-lock.recovery.2"]],
+  ] as const)("recovers persisted work after a recovery process exits %s", async (_stage, files) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "mach-report-interrupted-recovery-"));
+    try {
+      const seeded = await openFileReportJobStore({ directory });
+      const original = createReportJobService({ store: seeded, handlers: { xlsx: () => "pending" } });
+      try { await original.submit(request); } finally { await original.close(); await seeded.close(); }
+
+      // Create the exact persisted lock states in a real process which has exited before reopening.
+      const script = `
+        const {writeFileSync} = require("node:fs");
+        const {join} = require("node:path");
+        const [directory, ...locks] = process.argv.slice(1);
+        for (const name of locks) writeFileSync(join(directory, name), JSON.stringify({pid: process.pid}));
+        writeFileSync(join(directory, ".writer-lock.pending-" + process.pid + "-10000000-0000-4000-a000-100000000000"), "abandoned");
+        process.stdout.write(String(process.pid));`;
+      const deadPid = Number(execFileSync(process.execPath, ["-e", script, directory, ...files], { encoding: "utf8" }));
+      expect(() => process.kill(deadPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+
+      const opened = await Promise.allSettled(Array.from({ length: 6 }, () => openFileReportJobStore({ directory, recoverDeadOwner: true })));
+      const stores = opened.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+      try {
+        expect(stores).toHaveLength(1);
+        for (const result of opened) if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "conflict" });
+        expect((await readdir(directory)).some(name => name.startsWith(`.writer-lock.pending-${deadPid}-`))).toBe(false);
+        const resumed = createReportJobService({ store: stores[0]!, handlers: { xlsx: () => "recovered" } });
+        try { await expect(resumed.runNext("replacement")).resolves.toMatchObject({ status: "completed", result: "recovered" }); }
+        finally { await resumed.close(); }
+      } finally { await Promise.all(stores.map(store => store.close())); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it.each([["live", JSON.stringify({ pid: process.pid })], ["unknown", ""]])("preserves a %s recovery owner", async (_kind, recoveryContents) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "mach-report-protected-recovery-"));
+    const writer = path.join(directory, ".writer-lock"), guard = writer + ".recovery";
+    try {
+      const deadPid = Number(execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }));
+      const deadWriter = JSON.stringify({ pid: deadPid, token: "dead" });
+      await writeFile(writer, deadWriter);
+      await writeFile(guard, recoveryContents);
+      await expect(openFileReportJobStore({ directory })).rejects.toMatchObject({ code: "conflict" });
+      await expect(openFileReportJobStore({ directory, recoverDeadOwner: true })).rejects.toMatchObject({ code: "conflict" });
+      expect(await readFile(writer, "utf8")).toBe(deadWriter);
+      expect(await readFile(guard, "utf8")).toBe(recoveryContents);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it("finalizes a persisted cancellation after lease expiry without invoking the replacement handler", async () => {
     let now = 1000,
       finish!: (value: string) => void,

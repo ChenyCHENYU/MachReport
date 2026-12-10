@@ -31,6 +31,10 @@ export interface ReportDocumentStore {
 export class ReportDocumentError extends Error {
   constructor(readonly code: "input" | "capacity" | "conflict" | "missing" | "closed", message: string) { super(message); this.name = "ReportDocumentError"; }
 }
+const documentFailures = {
+  cancelled: { code: "cancelled", message: "报表文档生成已取消" },
+  generation: { code: "generation", message: "报表文档生成失败" }
+} as const;
 export function documentBudget(input: ReportDocumentBudget = {}): Required<ReportDocumentBudget> {
   const budget = { maxDocuments: input.maxDocuments ?? 32, maxBytes: input.maxBytes ?? 64_000_000, maxPages: input.maxPages ?? 10_000, maxPageBytes: input.maxPageBytes ?? 4_000_000, maxManifestBytes: input.maxManifestBytes ?? 1_000_000 };
   if (Object.values(budget).some(value => !Number.isSafeInteger(value) || value < 1)) throw new ReportDocumentError("input", "文档预算应为正安全整数");
@@ -47,15 +51,28 @@ export function documentBytes(value: unknown): number { return new TextEncoder()
 function validateDocumentPlan(plan: Omit<RenderPlan, "pages">): void {
   if (!plan || plan.schemaVersion !== RENDER_PLAN_SCHEMA_VERSION || "pages" in plan || plan.requiresRecalculation !== undefined && typeof plan.requiresRecalculation !== "boolean") throw new ReportDocumentError("input", "文档计划头应使用当前版本，且不得携带 pages");
 }
-function chargeManifest(next: ReportDocumentManifest, pageBytes: number): void {
+function chargeManifest(next: ReportDocumentManifest, pageBytes: number): number {
   next.bytes = 0;
   for (let index = 0; index < 8; index++) {
-    const charged = pageBytes + documentBytes(next);
-    if (charged === next.bytes) return;
+    const manifestBytes = documentBytes(next), charged = pageBytes + manifestBytes;
+    if (charged === next.bytes) return manifestBytes;
     next.bytes = charged;
   }
   throw new ReportDocumentError("capacity", "文档容量统计无效");
 }
+function failedDocument(manifest: ReportDocumentManifest, failure: NonNullable<ReportDocumentManifest["failure"]>): ReportDocumentManifest {
+  return { ...manifest, state: "failed", revision: manifest.revision + 1, failure };
+}
+const largestDefaultFailure = documentBytes(documentFailures.cancelled) >= documentBytes(documentFailures.generation)
+  ? documentFailures.cancelled : documentFailures.generation;
+/** Preserve room for both default terminal messages without charging it to manifest.bytes. */
+function documentCapacityCharge(value: ReportDocumentManifest, maxManifestBytes: number): number | undefined {
+  if (value.state !== "building") return value.bytes;
+  const failed = failedDocument(value, largestDefaultFailure);
+  const manifestBytes = chargeManifest(failed, value.bytes - documentBytes(value));
+  if (manifestBytes <= maxManifestBytes) return Math.max(value.bytes, failed.bytes);
+}
+interface DocumentRecord { manifest: ReportDocumentManifest; charge: number }
 export interface ReportDocumentDriver {
   write(manifest: ReportDocumentManifest, page?: { index: number; value: PlanPage }): Promise<void>;
   readPage(scope: string, id: string, index: number): Promise<PlanPage | undefined>;
@@ -63,28 +80,38 @@ export interface ReportDocumentDriver {
 }
 /** Internal adapter core: serializes mutations, snapshots before awaits, never holds file-backed pages. */
 export function createDocumentStoreDriver(driver: ReportDocumentDriver, budget: Required<ReportDocumentBudget>, loaded: ReportDocumentManifest[] = []): ReportDocumentStore {
-  const records = new Map<string, ReportDocumentManifest>(); let totalBytes = 0, pending = Promise.resolve();
+  const records = new Map<string, DocumentRecord>(); let totalBytes = 0, totalCharge = 0, pending = Promise.resolve();
   for (const value of loaded) {
     const key = documentIdentity(value.scope, value.id, value.version);
     validateDocumentPlan(value.plan);
     if (records.has(key) || !Number.isSafeInteger(value.bytes) || value.bytes < 0 || !Number.isSafeInteger(value.pageCount) || value.pageCount < 0 || value.pageCount > budget.maxPages || !["building", "complete", "failed"].includes(value.state) || value.revision !== value.pageCount + (value.state === "building" ? 0 : 1)) throw new ReportDocumentError("input", "文档清单无效");
-    records.set(key, documentSnapshot(value, budget.maxManifestBytes)); totalBytes += value.bytes;
-  }
-  function checkCapacity(next: ReportDocumentManifest, previous?: ReportDocumentManifest): void {
-    if (totalBytes - (previous?.bytes ?? 0) + next.bytes > budget.maxBytes || !previous && records.size >= budget.maxDocuments) throw new ReportDocumentError("capacity", "文档存储容量已满，请显式清理旧文档");
+    const manifest = documentSnapshot(value, budget.maxManifestBytes);
+    const charge = documentCapacityCharge(manifest, budget.maxManifestBytes) ?? manifest.bytes;
+    records.set(key, { manifest, charge });
+    totalBytes += manifest.bytes;
+    totalCharge += charge;
   }
   if (records.size > budget.maxDocuments || totalBytes > budget.maxBytes) throw new ReportDocumentError("capacity", "已存文档超过预算");
   const enqueue = <T>(run: () => Promise<T>): Promise<T> => { const task = pending.then(run); pending = task.then(() => undefined, () => undefined); return task; };
   const find = (scope: string, id: string, version: string, revision?: number): ReportDocumentManifest => {
-    const value = records.get(documentIdentity(scope, id, version));
+    const value = records.get(documentIdentity(scope, id, version))?.manifest;
     if (!value) throw new ReportDocumentError("missing", "文档不存在");
     if (value.version !== version || revision !== undefined && value.revision !== revision) throw new ReportDocumentError("conflict", "文档已变化，请重新读取清单");
     return value;
   };
-  const commit = async (next: ReportDocumentManifest, previous?: ReportDocumentManifest, page?: { index: number; value: PlanPage }) => {
-    const snapshot = documentSnapshot(next, budget.maxManifestBytes); checkCapacity(snapshot, previous);
+  const commit = async (next: ReportDocumentManifest, page?: { index: number; value: PlanPage }) => {
+    const key = documentIdentity(next.scope, next.id), previous = records.get(key);
+    const snapshot = documentSnapshot(next, budget.maxManifestBytes);
+    const charge = documentCapacityCharge(snapshot, budget.maxManifestBytes);
+    if (charge === undefined) throw new ReportDocumentError("capacity", "文档清单预算不足，无法预留失败状态");
+    const nextBytes = totalBytes - (previous?.manifest.bytes ?? 0) + snapshot.bytes;
+    const nextCharge = totalCharge - (previous?.charge ?? 0) + charge;
+    // Existing files can reopen under a tighter budget; terminal writes may reduce an unbacked reserve.
+    const chargeLimit = snapshot.state === "building" ? budget.maxBytes : Math.max(budget.maxBytes, totalCharge);
+    if (nextBytes > budget.maxBytes || nextCharge > chargeLimit || !previous && records.size >= budget.maxDocuments) throw new ReportDocumentError("capacity", "文档存储容量已满，请显式清理旧文档");
     await driver.write(snapshot, page);
-    records.set(documentIdentity(next.scope, next.id), snapshot); totalBytes += next.bytes - (previous?.bytes ?? 0);
+    records.set(key, { manifest: snapshot, charge });
+    totalBytes = nextBytes; totalCharge = nextCharge;
     return documentSnapshot(snapshot, budget.maxManifestBytes);
   };
   return {
@@ -108,7 +135,7 @@ export function createDocumentStoreDriver(driver: ReportDocumentDriver, budget: 
         if (previous.pageCount >= budget.maxPages) throw new ReportDocumentError("capacity", "文档页数超过预算");
         const next = { ...previous, revision: revision + 1, pageCount: previous.pageCount + 1 };
         chargeManifest(next, previous.bytes - documentBytes(previous) + documentBytes(value));
-        return commit(next, previous, { index: previous.pageCount, value });
+        return commit(next, { index: previous.pageCount, value });
       });
     },
     complete: (scope, id, version, revision, metadata, signal) => {
@@ -119,7 +146,7 @@ export function createDocumentStoreDriver(driver: ReportDocumentDriver, budget: 
         if (previous.state !== "building") throw new ReportDocumentError("conflict", "文档已完成");
         if (value && value.stats.pages !== previous.pageCount) throw new ReportDocumentError("input", "准备结果页数与文档页数不一致");
         const next = { ...previous, revision: revision + 1, state: "complete" as const, ...(value ? { metadata: value } : {}) };
-        chargeManifest(next, previous.bytes - documentBytes(previous)); return commit(next, previous);
+        chargeManifest(next, previous.bytes - documentBytes(previous)); return commit(next);
       });
     },
     fail: (scope, id, version, revision, failure) => {
@@ -128,11 +155,11 @@ export function createDocumentStoreDriver(driver: ReportDocumentDriver, budget: 
       return enqueue(async () => {
         const previous = find(scope, id, version, revision);
         if (previous.state !== "building") throw new ReportDocumentError("conflict", "终态文档不可变更");
-        const next = { ...previous, state: "failed" as const, revision: revision + 1, failure: value };
-        chargeManifest(next, previous.bytes - documentBytes(previous)); return commit(next, previous);
+        const next = failedDocument(previous, value);
+        chargeManifest(next, previous.bytes - documentBytes(previous)); return commit(next);
       });
     },
-    read: async (scope, id, signal) => { throwIfAborted(signal); const key = documentIdentity(scope, id); await pending; throwIfAborted(signal); const value = records.get(key); return value ? documentSnapshot(value, budget.maxManifestBytes) : undefined; },
+    read: async (scope, id, signal) => { throwIfAborted(signal); const key = documentIdentity(scope, id); await pending; throwIfAborted(signal); const value = records.get(key)?.manifest; return value ? documentSnapshot(value, budget.maxManifestBytes) : undefined; },
     readPage: (scope, id, version, index, signal) => enqueue(async () => {
       throwIfAborted(signal); const manifest = find(scope, id, version);
       if (!Number.isSafeInteger(index) || index < 0) throw new ReportDocumentError("input", "页索引应为非负安全整数");
@@ -144,7 +171,9 @@ export function createDocumentStoreDriver(driver: ReportDocumentDriver, budget: 
     remove: (scope, id, version, signal) => enqueue(async () => {
       throwIfAborted(signal); const key = documentIdentity(scope, id, version), previous = records.get(key);
       if (!previous) return false;
-      find(scope, id, version); await driver.remove(previous); records.delete(key); totalBytes -= previous.bytes; return true;
+      find(scope, id, version); await driver.remove(previous.manifest); records.delete(key);
+      totalBytes -= previous.manifest.bytes; totalCharge -= previous.charge;
+      return true;
     })
   };
 }
@@ -200,9 +229,7 @@ export async function writeReportDocument(store: ReportDocumentStore, input: {
     // An uncooperative producer must not delay cancellation; its late result cannot append a page.
     void Promise.resolve().then(() => iterator?.return?.()).catch(() => undefined);
     try {
-      await store.fail(scope, id, version, manifest.revision, signal?.aborted
-        ? { code: "cancelled", message: "报表文档生成已取消" }
-        : { code: "generation", message: "报表文档生成失败" });
+      await store.fail(scope, id, version, manifest.revision, signal?.aborted ? documentFailures.cancelled : documentFailures.generation);
     } catch { /* The caller still needs the original generation error if the store is unavailable. */ }
     throw error;
   }

@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, watch } from "vue";
 import type { ReportLocateEvent, ReportSearchSnapshot } from "../search";
 import type { ReportSearchState } from "./useReportSearch";
-import { findSearchHighlight } from "./useHighlight";
+import { findSearchHighlight, setSearchHighlightCurrent } from "./useHighlight";
 
 /** One current DOM marker and one completion per navigation intent, independent of window remounts. */
 export function useSearchLocation(host: {
@@ -25,11 +25,9 @@ export function useSearchLocation(host: {
   }
   function setMark(mark: HTMLElement | undefined): void {
     if (currentMark === mark) return;
-    currentMark?.classList.remove("mrp-hit-current");
-    currentMark?.removeAttribute("aria-current");
+    if (currentMark) setSearchHighlightCurrent(currentMark, false);
     currentMark = mark;
-    currentMark?.classList.add("mrp-hit-current");
-    currentMark?.setAttribute("aria-current", "true");
+    if (currentMark) setSearchHighlightCurrent(currentMark, true);
   }
   watch([() => host.search.activeMatch.value, host.search.navigationVersion], () => { setMark(undefined); completed = ""; }, { flush: "sync" });
   watch(snapshot, () => host.changed(getState()), { flush: "post", immediate: true });
