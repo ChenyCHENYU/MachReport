@@ -88,7 +88,9 @@ test("82列×2000行：实际字号、左右端可达、连续分段、远右搜
   expect(await root.locator(".mrp-page-holder td").count()).toBeLessThan(1500);
 
   // 主动适宽允许小于30%，并且实际可滚动几何随缩放收紧。
-  await root.getByRole("button", { name: "适宽", exact: true }).click();
+  const fitButton = root.getByRole("button", { name: "适宽", exact: true });
+  await fitButton.click();
+  await expect(fitButton).toHaveAttribute("aria-pressed", "true");
   await expect.poll(() => viewport.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(2);
   const fit = await root.locator(".mrp-scale-inner").evaluate((element) => new DOMMatrixReadOnly(getComputedStyle(element).transform).a);
   expect(fit).toBeLessThan(0.3);
@@ -101,6 +103,7 @@ test("82列×2000行：实际字号、左右端可达、连续分段、远右搜
   await expect.poll(() => root.locator(".mrp-scale-inner").evaluate((element) => new DOMMatrixReadOnly(getComputedStyle(element).transform).a))
     .toBeCloseTo(fit, 3);
   await root.getByRole("button", { name: "100%", exact: true }).click();
+  await expect.poll(() => viewport.evaluate(element => element.scrollWidth - element.clientWidth)).toBeGreaterThan(7000);
 
   // 同页两处命中分别滚到左侧和第82列。
   await root.getByRole("button", { name: "内容搜索" }).click();

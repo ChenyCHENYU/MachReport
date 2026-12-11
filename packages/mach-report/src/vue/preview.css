@@ -57,6 +57,8 @@
 }
 /* 外层按缩放尺寸占位；冻结窗格用原生 zoom 共享滚动坐标系。 */
 .mrp-scale { position: relative; margin: 0 auto; }
+/* Only the scaled width belongs to the scrollable area of a fitted wide report. */
+.mrp-wide-fit { overflow-x: clip; }
 .mrp-scale-inner { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; align-items: center; }
 .mrp-page-holder {
   background: #fff;

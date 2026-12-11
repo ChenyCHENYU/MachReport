@@ -59,8 +59,7 @@ describe("宽表预览", () => {
     Object.defineProperty(body, "clientWidth", { get: readWidth });
     if (mode === "fit") {
       await wrapper.findAll("button").find(button => button.text() === "适宽")!.trigger("click");
-      request.mock.lastCall![0](0);
-      await flushPromises();
+      expect(wrapper.find(".mrp-scale").classes()).toContain("mrp-wide-fit");
       readWidth.mockClear();
     }
     const readHeight = vi.fn(() => 400);
@@ -178,6 +177,10 @@ describe("缩放边界与取消", () => {
     state.setZoom(999);
     expect(state.zoom.value).toBe(3);
     state.setZoom("fit");
+    expect(state.zoom.value).toBe(952 / 10000);
+    state.applyFitZoom();
+    state.applyFitZoom();
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
     scope.stop();
     expect(cancel).toHaveBeenCalledTimes(2);
   });

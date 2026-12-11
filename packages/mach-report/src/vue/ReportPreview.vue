@@ -933,6 +933,7 @@ defineExpose({ ...controller, state });
         <div
           v-else
           class="mrp-scale"
+          :class="{ 'mrp-wide-fit': wideReport && zoomMode === 'fit' && zoom < 1 && !nativePaneZoom }"
           :style="{ width: `${contentSize.w * zoom}px`, height: `${contentSize.h * zoom}px` }"
         >
           <div

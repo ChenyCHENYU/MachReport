@@ -18,22 +18,27 @@ export function useZoom(
     fitRaf = 0;
   }
 
+  function measureFit(): void {
+    const inputs = getFitInputs();
+    const width = inputs?.viewport?.clientWidth ?? 0;
+    // ResizeObserver will measure a hidden viewport again once it becomes visible.
+    if (!inputs || width <= 48 || !Number.isFinite(inputs.pageWidthPx)) return;
+    zoom.value = Math.min(1, (width - 48) / Math.max(1, inputs.pageWidthPx));
+  }
+
   function applyFitZoom(): void {
-    cancelFit();
+    if (fitRaf) return;
     fitRaf = requestAnimationFrame(() => {
       fitRaf = 0;
-      if (zoomMode.value !== "fit") return;
-      const inputs = getFitInputs();
-      // 尚未显示的容器不应将报表缩成一条线；显示后由 resize 再计算。
-      if (!inputs?.viewport || inputs.viewport.clientWidth <= 48 || !Number.isFinite(inputs.pageWidthPx)) return;
-      zoom.value = Math.min(1, (inputs.viewport.clientWidth - 48) / Math.max(1, inputs.pageWidthPx));
+      if (zoomMode.value === "fit") measureFit();
     });
   }
 
   function setZoom(mode: "fit" | number): void {
     if (mode === "fit") {
+      cancelFit();
       zoomMode.value = "fit";
-      applyFitZoom();
+      measureFit();
     } else {
       if (!Number.isFinite(mode)) return;
       cancelFit();
