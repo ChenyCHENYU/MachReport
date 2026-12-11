@@ -117,6 +117,17 @@ describe("cooperative template review", () => {
     ).columns[0]!.field = "changed_after_start";
     expect(await pending).toEqual(expected);
   });
+  it("finishes review when an async progress observer rejects", async () => {
+    const input = document();
+    const expected = reviewReportTemplate(input, { fixtures });
+    const stages: string[] = [];
+    expect(await reviewReportTemplateAsync(input, { fixtures, onProgress: async progress => {
+      stages.push(progress.stage);
+      if (progress.stage === "template") throw new Error("template review progress unavailable");
+    } })).toEqual(expected);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stages).toEqual(["template", "fixture", "fixture", "fixture"]);
+  });
   it("cancels before inspecting a baseline or its bindings", async () => {
     const controller = new AbortController(),
       progress: string[] = [],

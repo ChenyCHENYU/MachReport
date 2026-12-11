@@ -28,21 +28,23 @@ export function setSearchHighlightCurrent(mark: HTMLElement, active: boolean): v
   continuations.get(mark)?.forEach(part => part.classList.toggle("mrp-hit-continuation-current", active));
 }
 
+function unwrapHighlights(elements: NodeListOf<Element>): void {
+  if (!elements.length) return;
+  const parents = new Set<ParentNode>();
+  elements.forEach(element => {
+    const parent = element.parentNode;
+    if (!parent) return;
+    while (element.firstChild) parent.insertBefore(element.firstChild, element);
+    element.remove();
+    parents.add(parent);
+  });
+  // normalize() walks the subtree; a paragraph with many hits only needs one pass.
+  for (const parent of parents) parent.normalize();
+}
+
 export function clearHighlights(root: HTMLElement): void {
-  const marks = root.querySelectorAll(`mark.${HIT_CLASS}`);
-  marks.forEach((mark) => {
-    const parent = mark.parentNode;
-    if (!parent) return;
-    while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-    mark.remove();
-    parent.normalize();
-  });
-  root.querySelectorAll(`span.${TEXT_CLASS}`).forEach(wrapper => {
-    const parent = wrapper.parentNode;
-    if (!parent) return;
-    while (wrapper.firstChild) parent.insertBefore(wrapper.firstChild, wrapper);
-    wrapper.remove(); parent.normalize();
-  });
+  unwrapHighlights(root.querySelectorAll(`mark.${HIT_CLASS}`));
+  unwrapHighlights(root.querySelectorAll(`span.${TEXT_CLASS}`));
 }
 
 function prepareHighlight(node: Text) {

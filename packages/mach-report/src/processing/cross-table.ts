@@ -2,7 +2,7 @@ import {
   createAggregateAccumulator,
   type AggregateOperation,
 } from "./aggregate";
-import { accumulatePivotRows } from "./pivot-accumulator";
+import { accumulatePivotRows, type PivotDimension } from "./pivot-accumulator";
 import type { TableTemplateColumn } from "../builder/table-template";
 
 export interface CrossTableOptions {
@@ -32,18 +32,15 @@ function own(row: Record<string, unknown>, field: string): unknown {
     ? row[field]
     : undefined;
 }
-function key(value: unknown): string {
-  if (value === null || value === undefined) return "null";
+function dimension(value: unknown): PivotDimension {
+  if (value === null || value === undefined) return { key: "null", label: "" };
   if (
     typeof value !== "string" &&
     typeof value !== "boolean" &&
     !(typeof value === "number" && Number.isFinite(value))
   )
     throw new Error("交叉表维度应为字符串、布尔、有限数字或空值");
-  return JSON.stringify([typeof value, value]);
-}
-function label(value: unknown): string {
-  return value === null || value === undefined ? "" : String(value);
+  return { key: JSON.stringify([typeof value, value]), label: String(value) };
 }
 function budget(value: number | undefined, fallback: number): number {
   const limit = value ?? fallback;
@@ -91,8 +88,8 @@ export function createCrossTable(
   };
   createAggregateAccumulator(measure); // Validate even when input is empty.
   const { groups, columns, columnTotals, totals } = accumulatePivotRows(input, {
-    row: row => ({ key: key(own(row, options.rowField)), label: label(own(row, options.rowField)) }),
-    column: row => ({ key: key(own(row, options.columnField)), label: label(own(row, options.columnField)) }),
+    row: row => dimension(own(row, options.rowField)),
+    column: row => dimension(own(row, options.columnField)),
     measures: [measure], totals: options.totals,
     check: (rows, columns) => {
       if (rows > rowLimit || columns > columnLimit) throw new Error("交叉表维度数量超出预算");

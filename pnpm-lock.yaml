@@ -8,6 +8,9 @@ overrides:
   uuid: ^11.1.1
   source-map-js: 1.2.2
 
+patchedDependencies:
+  archiver-utils@2.1.0: 62255ee1b8dfa07593fac6ebe9aa3218fba6689865419b533b72262213bd8f78
+
 importers:
 
   .:
@@ -3009,7 +3012,7 @@ snapshots:
 
   alien-signals@3.2.1: {}
 
-  archiver-utils@2.1.0:
+  archiver-utils@2.1.0(patch_hash=62255ee1b8dfa07593fac6ebe9aa3218fba6689865419b533b72262213bd8f78):
     dependencies:
       glob: 7.2.3
       graceful-fs: 4.2.11
@@ -3037,7 +3040,7 @@ snapshots:
 
   archiver@5.3.2:
     dependencies:
-      archiver-utils: 2.1.0
+      archiver-utils: 2.1.0(patch_hash=62255ee1b8dfa07593fac6ebe9aa3218fba6689865419b533b72262213bd8f78)
       async: 3.2.6
       buffer-crc32: 0.2.13
       readable-stream: 3.6.2

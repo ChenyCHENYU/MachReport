@@ -24,6 +24,12 @@ export function useDiscardGuard(host: {
     resolve?.(value);
   }
   function cancel(): void { revision++; settle(false); }
+  function rejectDecision(current: number, cause: unknown): void {
+    if (current !== revision) return;
+    try { host.error(cause); } catch { /* Error observers do not own guard decisions. */ }
+    // The observer may start another confirmation or unmount the preview.
+    if (current === revision) settle(false);
+  }
   async function check(reason: ReportDiscardReason): Promise<boolean> {
     cancel();
     if (!host.enabled() || !host.pending()) return true;
@@ -36,21 +42,14 @@ export function useDiscardGuard(host: {
       const approved = await new Promise<boolean>((resolve) => {
         resolveRequest = resolve;
         if (!hook) { request.value = context; return; }
-        Promise.resolve().then(() => hook(context)).then((value) => {
+        Promise.resolve().then(() => current === revision && hook(context)).then((value) => {
           if (current === revision) settle(value === true);
-        }, (cause: unknown) => {
-          if (current !== revision) return;
-          try { host.error(cause); } catch { /* Error observers do not own guard decisions. */ }
-          settle(false);
-        });
+        }, (cause: unknown) => rejectDecision(current, cause));
       });
       const next = host.snapshot?.() ?? [];
       return current === revision && approved === true && next.length === snapshot.length && snapshot.every((item, index) => Object.is(item, next[index]));
     } catch (cause) {
-      if (current === revision) {
-        try { host.error(cause); } catch { /* Isolate host observers. */ }
-        settle(false);
-      }
+      rejectDecision(current, cause);
       return false;
     }
   }

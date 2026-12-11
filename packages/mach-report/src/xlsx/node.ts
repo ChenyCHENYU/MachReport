@@ -180,13 +180,18 @@ export async function writeRowsToXlsx<Row extends object>(rows: AsyncIterable<Ro
     const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: destination, useStyles: true, useSharedStrings: false });
     const sheet = configureSheet(workbook, options);
     const alignments = automaticRowAlignments(options.columns);
+    // A streaming file has a fixed header. Keep its projections when the host reorders or edits columns.
+    const readers = options.columns.map(column => {
+      const { key, value } = column;
+      return value ? value.bind(column) : (row: Row) => row[key];
+    });
     while (true) {
       checkBudget(controller.signal, startedAt, options.maxDurationMs);
       const next = await waitForOutput(iterator.next(), controller.signal);
       assertOutputActive(controller.signal);
       if (next.done) break;
       if (rowsWritten >= (options.maxRows ?? MAX_DATA_ROWS)) throw new RangeError("XLSX export exceeded maxRows; no rows were silently omitted.");
-      const values = options.columns.map((column) => checkedValue(column.value ? column.value(next.value, rowsWritten) : next.value[column.key]));
+      const values = readers.map(read => checkedValue(read(next.value, rowsWritten)));
       commitDataRow(sheet, values, alignments);
       rowsWritten++;
       if (rowsWritten % (options.batchSize ?? 256) === 0) {
@@ -200,7 +205,7 @@ export async function writeRowsToXlsx<Row extends object>(rows: AsyncIterable<Ro
     assertOutputActive(controller.signal);
     completed = true;
     const result = { rowsWritten, elapsedMs: Date.now() - startedAt };
-    observeOutput(() => options.onProgress?.(result));
+    observeOutput(() => options.onProgress?.({ ...result }));
     return result;
   } finally {
     clearTimeout(deadline);

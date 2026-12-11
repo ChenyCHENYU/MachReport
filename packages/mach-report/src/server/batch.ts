@@ -1,5 +1,6 @@
 import { serializeJobJson } from "./job-store";
 import { throwIfAborted } from "./control";
+import { observeOutput } from "../output/progress";
 
 export interface ReportBatchCase { id: string; params: Record<string, string> }
 export type ReportBatchOutcome<T> = { id: string; index: number } & (
@@ -25,17 +26,11 @@ export function snapshotReportBatchCases(input: readonly ReportBatchCase[], maxi
   }
   return cases;
 }
-function reportBatchProgress<T>(outcomes: Array<ReportBatchOutcome<T> | undefined>, observer?: ReportBatchOptions["onProgress"]): void {
-  if (!observer) return;
-  const progress = { completed: 0, total: outcomes.length, failed: 0, cancelled: 0 };
-  for (const result of outcomes) {
-    if (!result) continue;
-    progress.completed++;
-    if (result.status === "failed") progress.failed++;
-    if (result.status === "cancelled") progress.cancelled++;
-  }
-  // UI observers cannot turn a committed instance or artifact into a failed generation.
-  try { observer(progress); } catch { /* Observation is independent of execution. */ }
+function reportBatchProgress(progress: ReportBatchProgress, status: ReportBatchOutcome<unknown>["status"], observer?: ReportBatchOptions["onProgress"]): void {
+  progress.completed++;
+  if (status === "failed") progress.failed++;
+  if (status === "cancelled") progress.cancelled++;
+  if (observer) observeOutput(() => observer({ ...progress }));
 }
 /** Browser/Node shared bounded runner. Return small receipts; persist/export large artifacts inside execute. */
 export async function runReportBatch<T>(input: readonly ReportBatchCase[], execute: (item: ReportBatchCase, context: { index: number; signal: AbortSignal }) => Promise<T>, options: ReportBatchOptions = {}): Promise<ReportBatchOutcome<T>[]> {
@@ -45,6 +40,7 @@ export async function runReportBatch<T>(input: readonly ReportBatchCase[], execu
   const cases = snapshotReportBatchCases(input, options.maxCases ?? 100);
   if (!cases.length) throw new RangeError("批量生成至少需要一组参数");
   const outcomes: Array<ReportBatchOutcome<T> | undefined> = Array.from({ length: cases.length });
+  const progress: ReportBatchProgress = { completed: 0, total: cases.length, failed: 0, cancelled: 0 };
   const controller = new AbortController(), abort = () => controller.abort(options.signal?.reason);
   options.signal?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
@@ -67,7 +63,7 @@ export async function runReportBatch<T>(input: readonly ReportBatchCase[], execu
           }
         }
       }
-      reportBatchProgress(outcomes, options.onProgress);
+      reportBatchProgress(progress, outcomes[index].status, options.onProgress);
     }
   }
   try { await Promise.all(Array.from({ length: Math.min(concurrency, cases.length) }, worker)); }

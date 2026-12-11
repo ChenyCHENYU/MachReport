@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTreeTable, validateTreeOptions, type TreeTableOptions } from "../processing/tree";
+import * as treeProcessing from "../processing/tree";
 import { paginateTemplate, estimateListLayoutCells, type ReportTemplate, type ListComponent } from "../layout/paginate";
 import { validateReportTemplate } from "../source/template-registry";
 import { createReportSource } from "../source/report-source";
@@ -44,6 +45,26 @@ describe("bounded hierarchical report processing", () => {
   it("handles nested children with stable IDs, explicit defaults and nonrecursive traversal", () => {
     const input = [{ id: 1, label: "root", children: [{ id: "1", label: "child", children: [{ id: 2, label: "leaf" }] }] }];
     expect(createTreeTable(input, { input: "nested", idField: "id", labelField: "label" }).entries.map(entry => [entry.key, entry.depth])).toEqual([[1, 0], ["1", 1], [2, 2]]);
+  });
+  it("matches parents by typed identity even for unusual string keys and signed zero", () => {
+    const input = [{ id: "0", parent: -0 }, { id: "__proto__", parent: "0" }, { id: 0 }, { id: 0.5, parent: "__proto__" }];
+    const result = createTreeTable(input, options);
+    expect(result.entries.map(entry => [entry.key, entry.depth])).toEqual([[0, 0], ["0", 1], ["__proto__", 2], [0.5, 3]]);
+    expect(() => createTreeTable([{ id: -0 }, { id: 0 }], options)).toThrow("重复");
+  });
+
+  it("uses the validated descendant count in the designer review, including empty samples", () => {
+    const flattened = vi.spyOn(treeProcessing, "flattenTreeInput");
+    try {
+      const { template } = fixture({ input: "nested", idField: "id", labelField: "label" });
+      const review = reviewReportTemplate({ schemaVersion: "1.0", id: "tree", name: "Tree", template }, { fixtures: [
+        { name: "nested", datasets: { cost: [{ id: "P", children: [{ id: "L" }] }] } },
+        { name: "empty", datasets: { cost: [] } }
+      ] });
+      expect(review.ok).toBe(true);
+      expect(review.samples.map(sample => sample.rows)).toEqual([2, 0]);
+      expect(flattened).toHaveBeenCalledTimes(2);
+    } finally { flattened.mockRestore(); }
   });
   it.each([
     [[{ id: "A", parent: "A", label: "self" }], "自身"],

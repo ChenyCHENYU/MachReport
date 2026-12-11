@@ -41,6 +41,23 @@ describe("case-insensitive source ranges", () => {
     expect(visit).not.toHaveBeenCalled();
   });
 
+  it("clears repeated hits with a single normalization of each styled run", () => {
+    const root = document.createElement("div");
+    const first = document.createElement("strong"), second = document.createElement("em");
+    first.textContent = "钢材 ".repeat(256);
+    second.textContent = "钢卷 ".repeat(256);
+    root.append(first, second);
+    const original = root.innerHTML;
+    expect(highlightTextNodes(root, "钢")).toBe(512);
+    const firstNormalize = vi.spyOn(first, "normalize"), secondNormalize = vi.spyOn(second, "normalize");
+    clearHighlights(root);
+    expect(root.innerHTML).toBe(original);
+    expect(first.childNodes).toHaveLength(1);
+    expect(second.childNodes).toHaveLength(1);
+    expect(firstNormalize).toHaveBeenCalledTimes(1);
+    expect(secondNormalize).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves markup boundaries and avoids changing existing marks, scripts and styles", () => {
     const root = document.createElement("div");
     root.innerHTML = '<span>İDATA</span><b> data</b><script>DATA</script><style>DATA</style><mark>DATA</mark>';

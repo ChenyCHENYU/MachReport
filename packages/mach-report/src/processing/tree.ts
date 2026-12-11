@@ -53,7 +53,6 @@ function identity(value: unknown): string | number {
   if (name(value) || typeof value === "number" && Number.isFinite(value)) return value as string | number;
   throw new Error("树节点业务键应为非空字符串或有限数字");
 }
-function keyOf(value: string | number): string { return JSON.stringify([typeof value, value]); }
 export function treeStructureFields(options: TreeTableOptions): string[] {
   return [options.idField, ...(options.input === "flat" ? [options.parentField ?? ""] : [options.childrenField ?? "children"])];
 }
@@ -94,21 +93,21 @@ export function validateTreeOptions(options: TreeTableOptions): void {
   if (options.indentMm !== undefined && (!Number.isFinite(options.indentMm) || options.indentMm < 0 || options.indentMm > 20)) throw new Error("树每级缩进应为 0–20 mm");
   limitsFor(options); checkAggregates(options);
 }
-function node(row: DataRow, options: TreeTableOptions, index: Map<string, TreeNode>, limits: TreeLimits): TreeNode {
+function node(row: DataRow, options: TreeTableOptions, index: Map<string | number, TreeNode>, limits: TreeLimits): TreeNode {
   if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("树节点应为对象");
   if (index.size >= limits.rows) throw new TreeRowLimitError(limits.rows);
-  const key = identity(row[options.idField]), token = keyOf(key);
-  if (index.has(token)) throw new Error(`树节点业务键重复：${String(key)}`);
-  const result: TreeNode = { original: row, row, key, depth: 0, children: [] }; index.set(token, result); return result;
+  const key = identity(row[options.idField]);
+  if (index.has(key)) throw new Error(`树节点业务键重复：${String(key)}`);
+  const result: TreeNode = { original: row, row, key, depth: 0, children: [] }; index.set(key, result); return result;
 }
-function flatNodes(input: readonly DataRow[], options: TreeTableOptions, index: Map<string, TreeNode>, limits: TreeLimits, signal?: AbortSignal): TreeNode[] {
+function flatNodes(input: readonly DataRow[], options: TreeTableOptions, index: Map<string | number, TreeNode>, limits: TreeLimits, signal?: AbortSignal): TreeNode[] {
   for (const row of input) { active(signal); node(row, options, index, limits); }
   const roots: TreeNode[] = [];
   for (const entry of index.values()) {
     active(signal);
     const value = entry.row[options.parentField!];
     if (value == null) { roots.push(entry); continue; }
-    const parent = index.get(keyOf(identity(value)));
+    const parent = index.get(identity(value));
     if (!parent) {
       if (options.orphan !== "root") throw new Error(`树节点 ${String(entry.key)} 的父节点不存在`);
       roots.push(entry); continue;
@@ -119,7 +118,7 @@ function flatNodes(input: readonly DataRow[], options: TreeTableOptions, index: 
   return roots;
 }
 interface Frame { rows: readonly DataRow[]; next: number; parent?: TreeNode }
-function nestedNodes(input: readonly DataRow[], options: TreeTableOptions, index: Map<string, TreeNode>, limits: TreeLimits, signal?: AbortSignal): TreeNode[] {
+function nestedNodes(input: readonly DataRow[], options: TreeTableOptions, index: Map<string | number, TreeNode>, limits: TreeLimits, signal?: AbortSignal): TreeNode[] {
   const roots: TreeNode[] = [], stack: Frame[] = [{ rows: input, next: 0 }];
   while (stack.length) {
     active(signal);
@@ -171,7 +170,7 @@ function leafAggregates(nodes: TreeNode[], options: TreeTableOptions, limits: Tr
 function nodesFor(input: readonly DataRow[], options: TreeTableOptions, signal?: AbortSignal): TreeNode[] {
   validateTreeOptions(options); active(signal);
   if (!Array.isArray(input)) throw new Error("树数据应为节点数组");
-  const limits = limitsFor(options), index = new Map<string, TreeNode>();
+  const limits = limitsFor(options), index = new Map<string | number, TreeNode>();
   const roots = options.input === "flat" ? flatNodes(input, options, index, limits, signal) : nestedNodes(input, options, index, limits, signal);
   return orderedNodes(roots, index.size, limits, signal);
 }

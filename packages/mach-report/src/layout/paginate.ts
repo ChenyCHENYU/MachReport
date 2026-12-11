@@ -31,6 +31,7 @@ import { resolveListAutoAlignment, listCellText as cellText, resolveListHeaderSt
 import type { ReportTemplateRepeat } from "../schema/component-binding";
 import { repeatTemplatePages } from "./record-pages";
 import { PaginateCellLimitError, PaginatePageLimitError } from "./pagination-errors";
+import { countGridCells, countComponentCells } from "./cell-count";
 export { PaginateCellLimitError, PaginatePageLimitError, PaginateChartComponentLimitError } from "./pagination-errors";
 
 import { iterateColumnVisualResolvers, type ColumnVisualResolver } from "./column-visual";
@@ -818,10 +819,6 @@ function outputPage(templatePage: TemplatePage, current: WorkingPage, anchors: P
   }
   return output;
 }
-function gridCells(grid: PlanGrid): number {
-  return grid.cells.reduce((sum, row) => sum + row.reduce((count, cell) => count + (cell ? 1 + (cell.children?.reduce((nested, child) => nested + componentCells(child), 0) ?? 0) : 0), 0), 0);
-}
-function componentCells(component: PlanComponent): number { return component.grid ? gridCells(component.grid) : 0; }
 function validatePaginateOptions(options: PaginateOptions): void {
   for (const key of ["maxPages", "maxCells", "knownTotalPages"] as const) if (options[key] !== undefined && (!Number.isSafeInteger(options[key]) || options[key]! < 1)) throw new RangeError(`${key} 应为正安全整数`);
   validateChartComponentLimit(options.maxChartComponents);
@@ -875,7 +872,7 @@ function* iteratePages(template: ReportTemplate, datasets: DatasetRows, options:
       checkPaginationAbort(options.signal);
       if (options.maxPages !== undefined && pageNumber >= options.maxPages) throw new PaginatePageLimitError(options.maxPages, pageNumber + 1);
       if (options.maxCells !== undefined) {
-        actualCells += [...current.components, ...anchors].reduce((sum, component) => sum + componentCells(component), 0);
+        actualCells += countComponentCells(current.components) + countComponentCells(anchors);
         if (actualCells > options.maxCells) throw new PaginateCellLimitError(options.maxCells, actualCells);
       }
       ready.push(outputPage(templatePage, current, anchors, ++pageNumber, isFinal, totalPages));
@@ -964,7 +961,7 @@ function estimatedSummaryExtras(list: ListComponent): { groups: number; total: n
 function estimateTreeCells(list: ListComponent, datasets: DatasetRows, signal?: AbortSignal): number {
   checkTreeList(list);
   const rows = flattenTreeInput(datasets[list.dataset] ?? [], list.tree!, signal), columns = list.columns.filter(column => !column.hidden).length;
-  const headerCells = list.header === false ? 0 : list.headerGrid ? gridCells(list.headerGrid) : columns;
+  const headerCells = list.header === false ? 0 : list.headerGrid ? countGridCells(list.headerGrid) : columns;
   return rows.length * columns + headerCells + Number(!!list.grandTotal) * 2 * columns;
 }
 export function estimateListLayoutCells(list: ListComponent, datasets: DatasetRows, options: Pick<PaginateOptions, "formula" | "signal"> = {}): number {
@@ -979,7 +976,7 @@ export function estimateListLayoutCells(list: ListComponent, datasets: DatasetRo
   // 首列是度量时，小计/总计标签独立成行，预检预算同样计入。
   const extra = estimatedSummaryExtras(list);
   let cells = (rows * (1 + 2 * groups + extra.groups) + Number(!!list.grandTotal) * (1 + extra.total)) * columns;
-  cells += list.header === false ? 0 : list.headerGrid ? gridCells(list.headerGrid) : columns;
+  cells += list.header === false ? 0 : list.headerGrid ? countGridCells(list.headerGrid) : columns;
   if (list.cardinality === "record" && rows === 0) cells += columns;
   if (list.detail) {
     const childRows = datasets[list.detail.dataset]?.length ?? 0, childColumns = list.detail.columns.filter((column) => !column.hidden).length;

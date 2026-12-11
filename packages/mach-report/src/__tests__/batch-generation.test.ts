@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import { runReportBatch, snapshotReportBatchCases, type ReportBatchCase } from "../server/batch";
+import { runReportBatch, snapshotReportBatchCases, type ReportBatchCase, type ReportBatchProgress } from "../server/batch";
 import { createReportRuntime } from "../server/runtime";
 import { createReportGenerationService } from "../server/generation";
 import { createMemoryReportInstanceStore, createReportInstanceManager, checkInstanceIdentity, reportInstanceSummary, snapshotReportInstance } from "../server/instance-store";
@@ -103,6 +103,28 @@ describe("batch execution and immutable report instances", () => {
     expect(stopped.map(item => item.status)).toEqual(["failed", "cancelled", "cancelled"]);
     await expect(runReportBatch([{ id: "a", params: {} }, { id: "a", params: {} }], async () => 0)).rejects.toThrow("唯一");
     await expect(runReportBatch(cases, async () => 0, { concurrency: 17 })).rejects.toThrow("1–16");
+  });
+  it("keeps progress counts independent of observer mutations and async rejection", async () => {
+    const cases = ["a", "b", "c"].map(id => ({ id, params: {} }));
+    const snapshots: ReportBatchProgress[] = [];
+    const results = await runReportBatch(cases, async ({ id }) => {
+      if (id === "b") throw new Error("row failed");
+      return id;
+    }, {
+      concurrency: 1, failure: "stop",
+      onProgress: async progress => {
+        snapshots.push({ ...progress });
+        progress.completed = -1;
+        if (snapshots.length === 1) throw new Error("progress observer unavailable");
+      },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(results.map(result => result.status)).toEqual(["completed", "failed", "cancelled"]);
+    expect(snapshots).toEqual([
+      { completed: 1, total: 3, failed: 0, cancelled: 0 },
+      { completed: 2, total: 3, failed: 1, cancelled: 0 },
+      { completed: 3, total: 3, failed: 1, cancelled: 1 },
+    ]);
   });
   it("preview is read-only; generation stores exact params, source/template revisions and zero/null/precision", async () => {
     const { service, runtime, store, query } = fixture();

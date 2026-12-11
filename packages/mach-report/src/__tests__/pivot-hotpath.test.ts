@@ -4,6 +4,14 @@ import { createCrossTable } from "../processing/cross-table";
 import { createMatrixTable } from "../processing/matrix";
 
 describe("shared pivot aggregation", () => {
+  it("takes the cross-table label and grouping key from the same dimension read", () => {
+    let rowReads = 0, columnReads = 0;
+    const rows = [{ get shift() { return ++rowReads === 1 ? "甲" : "乙"; }, get grade() { return ++columnReads === 1 ? "S304" : "S316"; } }];
+    const result = createCrossTable(rows, { rowField: "shift", columnField: "grade", aggregate: "count" });
+    expect(result.rows).toEqual([{ rowLabel: "甲", c0: 1 }]);
+    expect(result.columns.map(column => column.header)).toEqual(["shift", "S304"]);
+    expect([rowReads, columnReads]).toEqual([1, 1]);
+  });
   it("does not read measures for hidden row/column/grand totals", () => {
     let reads = 0;
     const rows = Array.from({ length: 200 }, (_, index) => ({ row: String(index % 4), column: "A", get value() { reads++; return "0.1"; } }));

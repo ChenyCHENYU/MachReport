@@ -1,7 +1,7 @@
 import { PaginateCellLimitError, PaginateChartComponentLimitError, PaginatePageLimitError } from "../layout/pagination-errors";
 import { DEFAULT_CHART_COMPONENT_LIMIT, validateChartComponentLimit } from "../layout/chart-layout";
 import type { DatasetRows, PaginateOptions, PaginateResult, ReportTemplate } from "../layout/paginate";
-import type { PlanComponent, RenderPlan } from "../schema/render-plan";
+import { countComponentCells } from "../layout/cell-count";
 
 export interface SourcePaginationLimits { maxPages?: number; maxCells?: number; maxChartComponents?: number }
 export interface SourcePaginationBudget extends SourcePaginationLimits {
@@ -18,10 +18,6 @@ function emptyRepeatedDataset(template: ReportTemplate, datasets: DatasetRows): 
   if (!template.repeat) return false;
   const rows = Object.prototype.hasOwnProperty.call(datasets, template.repeat.dataset) ? datasets[template.repeat.dataset] : undefined;
   return Array.isArray(rows) && rows.length === 0;
-}
-function planCells(plan: RenderPlan): number {
-  const count = (component: PlanComponent): number => component.grid?.cells.reduce((sum, row) => sum + row.reduce((size, cell) => size + (cell ? 1 + (cell.children?.reduce((total, child) => total + count(child), 0) ?? 0) : 0), 0), 0) ?? 0;
-  return plan.pages.reduce((sum, page) => sum + page.components.reduce((size, component) => size + count(component), 0), 0);
 }
 function remainingLimit(limit: number | undefined, used: number): number | undefined { return limit === undefined ? undefined : limit - used; }
 function boundedLimit(remaining: number | undefined, local?: number): number | undefined { return remaining === undefined ? local : Math.max(1, Math.min(remaining, local ?? remaining)); }
@@ -43,15 +39,22 @@ export function accountSourcePagination(budget: SourcePaginationBudget, result: 
   const remainingPages = remainingLimit(budget.maxPages, budget.usedPages), remainingCharts = budget.maxChartComponents - budget.usedChartComponents;
   if (remainingPages !== undefined && result.plan.pages.length > remainingPages) throw new PaginatePageLimitError(remainingPages, result.plan.pages.length);
   if (result.chartComponents > remainingCharts) throw new PaginateChartComponentLimitError(remainingCharts, result.chartComponents);
-  const cells = planCells(result.plan), remainingCells = remainingLimit(budget.maxCells, budget.usedCells);
-  if (remainingCells !== undefined && cells > remainingCells) throw new PaginateCellLimitError(remainingCells, cells);
+  if (budget.maxCells !== undefined) {
+    const remaining = budget.maxCells - budget.usedCells;
+    const cells = result.plan.pages.reduce((sum, page) => sum + countComponentCells(page.components), 0);
+    if (cells > remaining) throw new PaginateCellLimitError(remaining, cells);
+    budget.usedCells += cells;
+  }
   budget.usedPages += result.plan.pages.length;
-  budget.usedCells += cells;
   budget.usedChartComponents += result.chartComponents;
 }
 export function sourcePaginationError(error: unknown, budget: SourcePaginationBudget): unknown {
   if (error instanceof PaginatePageLimitError && budget.maxPages !== undefined && (error.limit === budget.maxPages - budget.usedPages || error.limit === 0)) return new PaginatePageLimitError(budget.maxPages, budget.usedPages + error.actual);
-  if (error instanceof PaginateCellLimitError && budget.maxCells !== undefined) return new PaginateCellLimitError(budget.maxCells, budget.usedCells + error.actual);
+  if (error instanceof PaginateCellLimitError && budget.maxCells !== undefined) {
+    const remaining = budget.maxCells - budget.usedCells;
+    // Pagination accepts positive limits; accounting can also report zero once exhausted.
+    if (error.limit === remaining || remaining === 0) return new PaginateCellLimitError(budget.maxCells, budget.usedCells + error.actual);
+  }
   if (error instanceof PaginateChartComponentLimitError && error.limit === budget.maxChartComponents - budget.usedChartComponents) return new PaginateChartComponentLimitError(budget.maxChartComponents, budget.usedChartComponents + error.estimated);
   return error;
 }

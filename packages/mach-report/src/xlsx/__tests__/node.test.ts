@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ExcelJS from "exceljs";
 import { describe, expect, it, vi } from "vitest";
-import { writeRowsToXlsx, type XlsxStreamColumn } from "../node";
+import { writeRowsToXlsx, type XlsxStreamColumn, type XlsxStreamProgress } from "../node";
 
 function collectedStream() {
   const chunks: Buffer[] = [];
@@ -15,6 +15,43 @@ function collectedStream() {
 }
 
 describe("Node streaming XLSX data writer", () => {
+  it("keeps the final receipt independent of mutable progress events", async () => {
+    const output = collectedStream();
+    const onProgress = vi.fn((event: XlsxStreamProgress) => {
+      event.rowsWritten = -1;
+      event.elapsedMs = -1;
+    });
+    const options = { stream: output.stream, columns: [{ key: "id" as const }], onProgress };
+    const receipt = await writeRowsToXlsx([{ id: 1 }, { id: 2 }], options);
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(onProgress.mock.contexts[0]).toBe(options);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(output.buffer()).buffer);
+    expect(receipt.rowsWritten).toBe(workbook.worksheets[0]!.rowCount - 1);
+    expect(receipt.elapsedMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("keeps each value under its original header when the host reconfigures columns mid-stream", async () => {
+    type Row = { heat: string; tonnes: number };
+    const heat: XlsxStreamColumn<Row> = { key: "heat", header: "Heat" };
+    const tonnes: XlsxStreamColumn<Row> = { key: "tonnes", header: "Weight", value: row => row.tonnes };
+    const columns = [heat, tonnes];
+    async function* source() {
+      yield { heat: "A", tonnes: 5 };
+      heat.key = "tonnes";
+      tonnes.value = () => -1;
+      columns.reverse();
+      yield { heat: "B", tonnes: 7 };
+    }
+    const output = collectedStream();
+    await writeRowsToXlsx(source(), { stream: output.stream, columns });
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(output.buffer()).buffer);
+    const sheet = workbook.worksheets[0]!;
+    expect(sheet.getColumn(1).values.slice(1)).toEqual(["Heat", "A", "B"]);
+    expect(sheet.getColumn(2).values.slice(1)).toEqual(["Weight", 5, 7]);
+  });
+
   it("consumes an async source and creates real typed Excel rows while reporting batches", async () => {
     const output = collectedStream();
     const progress: number[] = [];

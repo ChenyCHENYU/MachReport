@@ -54,6 +54,20 @@ describe("replacement guard decisions", () => {
     const guard = useDiscardGuard({ pending: () => true, enabled: () => true, reportIds: () => [], hook: () => () => { throw new Error("offline"); }, error });
     expect(await guard.check("replace")).toBe(false); expect(error).toHaveBeenCalledOnce();
   });
+  it("keeps a new confirmation started by the host error observer pending", async () => {
+    let retry: Promise<boolean> | undefined;
+    let retryHook = false;
+    const guard = useDiscardGuard({
+      pending: () => true, enabled: () => true, reportIds: () => ["daily"],
+      hook: () => retryHook ? undefined : () => { throw new Error("host dialog unavailable"); },
+      error: () => { retryHook = true; retry = guard.check("leave"); }
+    });
+    expect(await guard.check("reload")).toBe(false);
+    expect(guard.request.value?.reason).toBe("leave");
+    expect(guard.pending.value).toBe(true);
+    guard.settle(true);
+    expect(await retry).toBe(true);
+  });
   it("settles a cancelled host hook and rejects an approval for a changed draft snapshot", async () => {
     let revision = 0;
     let approve!: (value: boolean) => void;
@@ -64,6 +78,16 @@ describe("replacement guard decisions", () => {
 });
 
 describe("preview product workflows", () => {
+  it("opens only the latest host discard dialog when navigation is requested twice in the same turn", async () => {
+    const beforeDiscard = vi.fn(() => true);
+    const { wrapper, api } = await fixture({ beforeDiscard });
+    const input = await begin(wrapper); await input.setValue("7");
+    const first = api.confirmDiscard!("reload");
+    const second = api.confirmDiscard!("leave");
+    expect(await Promise.all([first, second])).toEqual([false, true]);
+    expect(beforeDiscard).toHaveBeenCalledTimes(1);
+    expect(beforeDiscard).toHaveBeenCalledWith(expect.objectContaining({ reason: "leave" }));
+  });
   it("keeps a local draft on rejected reload and replaces only after explicit approval", async () => {
     const { wrapper, api, fetcher } = await fixture();
     const input = await begin(wrapper); await input.setValue("8"); await input.trigger("keydown", { key: "Enter" }); await flushPromises();

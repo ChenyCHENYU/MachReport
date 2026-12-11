@@ -48,3 +48,9 @@ node scripts/create-acceptance-pack.mjs --out=/absolute/path/to/acceptance
 填写 `results.json` 的人员、ISO时间、Office/浏览器/打印机/扫码枪/屏幕阅读器版本，每项填 `passed` 与证据文件路径；失败保留实际结果和重现步骤，修复后追加复验记录。与manifest版本、样例摘要一起归档。
 
 2026-10-24：用户确认当前没有实机验收环境。本轮外部验收状态保持 **未执行**；验收包可随时交给具备环境的人员执行。`wl-ui-produce` 按用户要求暂不升级。
+
+### 2.30.1 的 LibreOffice 兼容性（2026-12-11）
+
+在 macOS 的 LibreOffice 26.8.2.2 中，Calc 打开了两份标准 XLSX 和一份流式 XLSX，Writer/Web 打开了 HTML 兼容 `.doc`。用各应用导出 PDF，核对了前导零编号、真实零与空白、百分比、精确十进制文本和布尔值。富文本保留了粗体、斜体和下划线，从 Calc 导出的 PDF 位图独立解码得到 `MACHREPORT:000001:0KG`。
+
+两份标准 XLSX 和一份 `.doc` 各输出一页，在相同的 150 DPI 下逐页比对，像素与 2.30.0 样例一致。额外的流式宽列样例按 Calc 默认打印设置分两页，列顺序及两条记录均核对通过。Microsoft Excel/Word、实体打印、扫码枪及屏幕阅读器人工验收仍待执行。

@@ -15,12 +15,10 @@ import {
 } from "./template-registry";
 import { diffReportTemplates, type ReportTemplateDiff } from "./template-diff";
 import type { RenderPlan } from "../schema/render-plan";
+import { observeOutput } from "../output/progress";
 import { collectTemplateDatasetBindings } from "./template-bindings";
 import { validateReportParams } from "./param-validation";
-import {
-  templateValidationDatasets,
-  templateDatasetRowCount,
-} from "./template-tree-data";
+import { templateValidationDatasets } from "./template-tree-data";
 
 export interface ReportTemplateReviewIssue {
   code:
@@ -118,12 +116,12 @@ function checkBindings(
     });
   }
 }
-function checkSample(
+function validatedSampleRowCount(
   fixture: ReportTemplateFixture,
   template: ReportTemplate,
   options: ReportTemplateReviewOptions,
   issues: ReportTemplateReviewIssue[],
-): boolean {
+): number | undefined {
   const limit = options.maxSampleRows ?? 1000;
   let validationData: DatasetRows;
   try {
@@ -138,7 +136,7 @@ function checkSample(
       fixture: fixture.name,
       message: error instanceof Error ? error.message : String(error),
     });
-    return false;
+    return;
   }
   const rows = Object.values(validationData).reduce(
     (sum, values) => sum + values.length,
@@ -152,7 +150,7 @@ function checkSample(
       fixture: fixture.name,
       message: `样例 ${rows} 行超过预算 ${limit}，请显式选择验收样例`,
     });
-    return false;
+    return;
   }
   const used = new Set(
     collectTemplateDatasetBindings(template).map((binding) => binding.dataset),
@@ -173,7 +171,7 @@ function checkSample(
           fixture: fixture.name,
         })),
       );
-      if (!checked.ok) return false;
+      if (!checked.ok) return;
     } catch (error) {
       issues.push({
         code: "dataset",
@@ -181,10 +179,10 @@ function checkSample(
         path: `$.dataSchemas.${name}`,
         message: String(error),
       });
-      return false;
+      return;
     }
   }
-  return true;
+  return rows;
 }
 function labelOutputLocation(
   plan: RenderPlan,
@@ -275,7 +273,8 @@ function sample(
     })),
   );
   if (!params.ok) return;
-  if (!checkSample(fixture, document.template, options, review.issues)) return;
+  const rows = validatedSampleRowCount(fixture, document.template, options, review.issues);
+  if (rows === undefined) return;
   try {
     const { plan, warnings } = paginateTemplate(
       document.template,
@@ -312,7 +311,7 @@ function sample(
     review.samples.push({
       name: fixture.name,
       pages: plan.pages.length,
-      rows: templateDatasetRowCount(document.template, fixture.datasets),
+      rows,
       diagnostics,
     });
   } catch (error) {
@@ -460,11 +459,7 @@ function notifyReviewProgress(
   options: ReportTemplateReviewAsyncOptions,
   progress: ReportTemplateReviewProgress,
 ): void {
-  try {
-    options.onProgress?.(progress);
-  } catch {
-    /* Observers cannot change validation results. */
-  }
+  if (options.onProgress) observeOutput(() => options.onProgress?.(progress));
 }
 /** Yields between structural/baseline checks and every bounded fixture; no fetching or persistence. */
 export async function reviewReportTemplateAsync(

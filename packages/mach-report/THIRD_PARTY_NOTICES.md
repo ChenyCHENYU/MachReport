@@ -2,6 +2,8 @@
 
 The published package also includes `dist/sbom.cdx.json`, `dist/licenses/` and `dist/artifact-integrity.json` for the resolved optional PDF, Excel, SQL and code-generation dependency closure. Missing upstream notice texts are explicitly marked in the inventory. The notices below additionally preserve embedded code/font asset attribution.
 
+The Node streaming XLSX writer includes a patched copy of MIT-licensed `archiver-utils` 2.1.0. Three deprecated Buffer constructor calls use `Buffer.alloc` or `Buffer.from`. The patch is recorded in `patches/archiver-utils@2.1.0.patch` in the source repository and its hash in the pnpm lockfile. The original license is included in `dist/licenses/archiver-utils-2.1.0.txt`.
+
 The optional `@agile-team/mach-report/codes` build includes the following third-party software. Their original licenses remain applicable to their respective components and embedded font assets. These notices do not change the MachReport license. The encoding and raster libraries are absent from the core entry.
 
 Upstream: https://github.com/metafloor/bwip-js, https://github.com/image-js/fast-png, https://github.com/image-js/iobuffer, https://github.com/nodeca/pako.

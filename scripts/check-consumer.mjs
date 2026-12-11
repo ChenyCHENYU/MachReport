@@ -48,6 +48,9 @@ try {
   writeFileSync(resolve(scratch, "font.ttf"), readFileSync(resolve(packageDir, "src/pdf/__tests__/fixtures/cjk-outline.ttf")));
 
   const runtime = `
+process.on("warning", warning => {
+  if (warning.code === "DEP0005") throw warning;
+});
 const documents = server.createMemoryReportDocumentStore();
 const documentIdentity = {scope:"consumer",id:"window",version:"v1",plan:{schemaVersion:core.RENDER_PLAN_SCHEMA_VERSION}};
 await server.writeReportDocument(documents,{...documentIdentity,pages:[{pageWidthMm:80,pageHeightMm:55,components:[]}]});
@@ -156,8 +159,15 @@ const savedExcel = await instances.exportInstance({ scope: instance.scope, id: i
 if (!instance.output || savedExcel.stats.rows !== 1 || savedExcel.bytes[0] !== 0x50) throw new Error("Packed saved-instance output failed");
 const collected = [];
 const destination = new nodeStream.Writable({ write(chunk, _encoding, done) { collected.push(Buffer.from(chunk)); done(); } });
-await nodeXlsx.writeRowsToXlsx((async function* () { yield { id: "0001", qty: 0 }; yield { id: "0002", qty: 2 }; })(), { stream: destination, columns: [{ key: "id" }, { key: "qty" }], batchSize: 1 });
-if (Buffer.concat(collected).subarray(0, 2).toString() !== "PK") throw new Error("Node streaming entry resolved the browser ExcelJS build");
+const streamed = await nodeXlsx.writeRowsToXlsx((async function* () { yield { id: "0001", qty: 0 }; yield { id: "0002", qty: 2 }; })(), { stream: destination, columns: [{ key: "id" }, { key: "qty" }], batchSize: 1 });
+const streamedWorkbook = new xlsxResult.workbook.constructor();
+await streamedWorkbook.xlsx.load(Buffer.concat(collected));
+const streamedSheet = streamedWorkbook.worksheets[0];
+if (streamed.rowsWritten !== 2 || streamedSheet.rowCount !== 3 ||
+    streamedSheet.getCell("A2").value !== "0001" || streamedSheet.getCell("B2").value !== 0 ||
+    streamedSheet.getCell("A3").value !== "0002" || streamedSheet.getCell("B3").value !== 2) {
+  throw new Error("Packed streaming XLSX lost rows or cell types");
+}
 const manager = core.createTemplateManager(core.createMemoryTemplateStore());
 const draft = await manager.saveDraft(document, { expectedRevision: null });
 const published = await manager.publish(document.id, { expectedRevision: draft.revision });
@@ -189,8 +199,8 @@ if (isolatedPdf.bytes[0] !== 37 || isolatedExcel.bytes[0] !== 0x50 || isolatedPd
   writeFileSync(resolve(scratch, "worker-fixture.mjs"), `import { createTableTemplate } from "@agile-team/mach-report"; import { createReportRuntime } from "@agile-team/mach-report/server"; import { serveNodeReportWorker } from "@agile-team/mach-report/server/node"; serveNodeReportWorker(createReportRuntime({ reports: { worker: { template: createTableTemplate({ columns: [{ header: "ID", field: "id" }] }), datasets: { detail: [{ id: "0001" }] } } } }));`);
   writeFileSync(resolve(scratch, "smoke.mjs"), `${esmImports}\nimport * as nodeStream from "node:stream";\n${runtime}`);
   writeFileSync(resolve(scratch, "smoke.cjs"), `${cjsImports}\nconst nodeStream = require("node:stream");\n(async () => {${runtime.replace('new URL("./worker-fixture.mjs", import.meta.url)', 'require("node:path").resolve(__dirname, "worker-fixture.mjs")')}})().catch(error => { console.error(error); process.exitCode = 1; });`);
-  run(process.execPath, ["smoke.mjs"]);
-  run(process.execPath, ["smoke.cjs"]);
+  run(process.execPath, ["--pending-deprecation", "smoke.mjs"]);
+  run(process.execPath, ["--pending-deprecation", "smoke.cjs"]);
 
   const consumer = `import { createTemplate, paginateTemplate, paginateTemplatePages, reviewReportTemplate, reviewReportTemplateAsync, type ReportTemplateReviewProgress, imposeLabelSheets, type LabelSheetOptions } from "@agile-team/mach-report";
 import { createCodeAssetRenderers } from "@agile-team/mach-report/codes";
