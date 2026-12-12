@@ -1,4 +1,5 @@
-import { jobByteLength, jobRequestHash, terminalJob, type ReportJobPruneOptions, type ReportJobPruneResult } from "./job-retention";
+import { jobRequestHash, terminalJob, type ReportJobPruneOptions, type ReportJobPruneResult } from "./job-retention";
+import { isJobStorageCapacityError, JobJsonLimitError } from "./job-errors";
 import { createReportJobHeartbeat } from "./job-heartbeat";
 import {
   cloneJob,
@@ -14,6 +15,17 @@ import {
 
 class ReportJobResultBudgetError extends ReportJobError {
   constructor() { super("capacity", "任务结果超过独立预算，请保存文件引用"); }
+}
+
+function snapshotJobResult(value: ReportJobJson, maxBytes: number): ReportJobJson {
+  let json: string;
+  try { json = serializeJobJson(value); }
+  catch (error) {
+    if (error instanceof JobJsonLimitError) throw new ReportJobResultBudgetError();
+    throw error;
+  }
+  if (new TextEncoder().encode(json).byteLength > maxBytes) throw new ReportJobResultBudgetError();
+  return JSON.parse(json) as ReportJobJson;
 }
 
 export interface ReportJobExecutionContext {
@@ -143,6 +155,7 @@ async function claim(
           lease: { owner: workerId, expiresAt: claimedAt + leaseMs },
         };
     if (next.status === "cancelled") delete next.lease;
+    else delete next.progress; // Progress belongs to the attempt that reported it.
     if (
       await options.store.compareAndSwap(
         candidate.scope,
@@ -248,8 +261,7 @@ async function executeJob(
         signal: controller.signal,
         reportProgress,
       });
-      result = JSON.parse(serializeJobJson(value)) as ReportJobJson;
-      if (jobByteLength(result) > settings.maxResultBytes) throw new ReportJobResultBudgetError();
+      result = snapshotJobResult(value, settings.maxResultBytes);
     }
   } catch (error) {
     failure = error ?? new Error("报表任务执行失败");
@@ -318,7 +330,7 @@ async function finishJob(
 async function persistJobOutcome(store: ReportJobStore, record: ReportJobRecord, next: ReportJobRecord): Promise<ReportJobRecord> {
   try { return await mutate(store, record, next, ["lease"]); }
   catch (error) {
-    if (!(error instanceof ReportJobError) || error.code !== "capacity" || next.status !== "completed") throw error;
+    if (next.status !== "completed" || !isJobStorageCapacityError(error)) throw error;
     // The store reserves the small failed state at admission; oversized artifacts never strand accepted work.
     delete next.result;
     next.status = "failed";

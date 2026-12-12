@@ -71,6 +71,37 @@ describe("read-only selection calculations", () => {
     const plan = planOf(component(rows, 201));
     expect(await calculateReportSelection(plan, range())).toMatchObject({ value: 1, selectedCells: 1 });
   });
+  it("rejects a different grid even when its physical address is also a business table ID", async () => {
+    const source = component([[{ value: 25 }]]);
+    source.table = { id: "0:1", role: "body", rowIndex: 0, columnKeys: ["amount"] };
+    const other = component([[{ value: 75 }]]);
+    const selection = { anchor: cellAddress(), focus: cellAddress(0, 0, 0, 1) };
+    await expect(calculateReportSelection(planOf(source, other), selection)).rejects.toMatchObject({ code: "selection" });
+  });
+  it("maps reordered wide-table fragments with linear column-key reads", async () => {
+    const width = 100, height = 40;
+    const keys = Array.from({ length: width }, (_, index) => `c${index}`);
+    let keyReads = 0;
+    const observedKeys = new Proxy(keys, { get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) keyReads++;
+      return Reflect.get(target, property, receiver);
+    } });
+    const row = keys.map((_, index) => ({ value: index + 1 }));
+    const first = component([row]);
+    first.table = { id: "cost", role: "body", rowIndex: 0, columnKeys: observedKeys };
+    const rest = component(Array.from({ length: height - 1 }, () => [...row].reverse()));
+    rest.table = { id: "cost", role: "body", rowIndex: 1, columnKeys: [...keys].reverse() };
+    const selection = { anchor: cellAddress(), focus: cellAddress(height - 2, 0, 0, 1) };
+    const result = await calculateReportSelection(planOf(first, rest), selection);
+    expect(result).toMatchObject({ value: height * width * (width + 1) / 2, numericCells: height * width });
+    expect(keyReads).toBeLessThanOrEqual(width * 5);
+  });
+  it("keeps duplicate column keys at their first position when selecting a later interval", async () => {
+    const source = component([[{ value: 1 }, { value: 2 }, { value: 100 }, { value: 4 }, { value: 200 }, { value: 6 }]]);
+    source.table = { id: "cost", role: "body", rowIndex: 0, columnKeys: ["a", "b", "a", "c", "c", "d"] };
+    const selection = { anchor: cellAddress(0, 5), focus: cellAddress(0, 1) };
+    expect(await calculateReportSelection(planOf(source), selection)).toMatchObject({ value: 12, numericCells: 3 });
+  });
   it("skips unrelated logical table fragments across pages without raising scan limits", async () => {
     const columns = Array.from({ length: 201 }, (_, index) => `field_${index}`);
     const plan: RenderPlan = { schemaVersion: "test", pages: Array.from({ length: 1000 }, (_, index) => {

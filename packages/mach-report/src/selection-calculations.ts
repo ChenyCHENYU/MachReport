@@ -27,7 +27,7 @@ export type ReportCalculationErrorCode = "selection" | "limit" | "expression" | 
 export class ReportCalculationError extends Error {
   constructor(readonly code: ReportCalculationErrorCode) { super(`Report calculation: ${code}`); this.name = "ReportCalculationError"; }
 }
-interface Bounds { grid: string; rowStart: number; rowEnd: number; columnStart: number; columnEnd: number; origin?: PlanComponent["table"] }
+interface Bounds { grid: string; rowStart: number; rowEnd: number; columnStart: number; columnEnd: number; columns?: ReadonlyMap<string, number> }
 interface Work { scanned: number; maxScanned: number; signal?: AbortSignal; yieldToHost(): Promise<void> }
 interface Samples { values: number[]; seen: Set<string>; excluded: number; selected: number }
 function abort(signal?: AbortSignal): void {
@@ -51,19 +51,30 @@ function coordinate(plan: RenderPlan, address: ReportCellAddress, origin: Report
   const columns = component.grid.colWidthsMm?.length ?? component.grid.cells.reduce((max, row) => Math.max(max, row.length), 1);
   if (address.columnIndex >= columns) throw new ReportCalculationError("selection");
   const table = component.table, source = plan.pages[origin.pageIndex]?.components[origin.componentIndex]?.table;
-  if (table && source && table.id === source.id) {
+  if (source) {
+    if (table?.id !== source.id) throw new ReportCalculationError("selection");
     const column = source.columnKeys.indexOf(table.columnKeys[address.columnIndex] ?? "");
     if (column < 0) throw new ReportCalculationError("selection");
     return { grid: table.id, row: rowOffset(component) + address.rowIndex, column };
   }
   return { grid: `${address.pageIndex}:${address.componentIndex}`, row: address.rowIndex, column: address.columnIndex };
 }
+function selectedColumns(keys: readonly string[], start: number, end: number): ReadonlyMap<string, number> {
+  const positions = new Map<string, number>();
+  // indexOf maps duplicate keys to their first physical column, even after a fragment reorders them.
+  for (let i = end; i >= start; i--) positions.set(keys[i]!, i);
+  for (let i = 0; i < start; i++) positions.delete(keys[i]!);
+  return positions;
+}
 function boundsFor(plan: RenderPlan, selection: ReportCalculationSelection, maxCells: number): Bounds {
   const a = coordinate(plan, selection.anchor, selection.anchor), b = coordinate(plan, selection.focus, selection.anchor);
   if (a.grid !== b.grid) throw new ReportCalculationError("selection");
   const area = (Math.abs(a.row - b.row) + 1) * (Math.abs(a.column - b.column) + 1);
   if (!Number.isSafeInteger(area) || area > maxCells) throw new ReportCalculationError("limit");
-  return { grid: a.grid, rowStart: Math.min(a.row, b.row), rowEnd: Math.max(a.row, b.row), columnStart: Math.min(a.column, b.column), columnEnd: Math.max(a.column, b.column), origin: plan.pages[selection.anchor.pageIndex]!.components[selection.anchor.componentIndex]!.table };
+  const columnStart = Math.min(a.column, b.column), columnEnd = Math.max(a.column, b.column);
+  const table = plan.pages[selection.anchor.pageIndex]!.components[selection.anchor.componentIndex]!.table;
+  return { grid: a.grid, rowStart: Math.min(a.row, b.row), rowEnd: Math.max(a.row, b.row), columnStart, columnEnd,
+    columns: table && selectedColumns(table.columnKeys, columnStart, columnEnd) };
 }
 function dateFormat(format: string | undefined): boolean {
   if (!format) return false;
@@ -86,21 +97,18 @@ function record(samples: Samples, cell: GridCell | null, key: string): void {
   if (value === null) samples.excluded++; else samples.values.push(value);
 }
 function componentMatches(component: PlanComponent, pageIndex: number, componentIndex: number, bounds: Bounds): boolean {
-  return bounds.origin ? component.table?.id === bounds.origin.id : `${pageIndex}:${componentIndex}` === bounds.grid;
-}
-function logicalColumn(component: PlanComponent, column: number, bounds: Bounds): number {
-  return bounds.origin ? bounds.origin.columnKeys.indexOf(component.table!.columnKeys[column] ?? "") : column;
+  return bounds.columns ? component.table?.id === bounds.grid : `${pageIndex}:${componentIndex}` === bounds.grid;
 }
 function selectedKey(component: PlanComponent, row: number, column: number, bounds: Bounds): string | null {
-  const logicalRow = bounds.origin ? rowOffset(component) + row : row;
-  const logicalCol = logicalColumn(component, column, bounds);
+  const logicalRow = bounds.columns ? rowOffset(component) + row : row;
+  const logicalCol = bounds.columns ? bounds.columns.get(component.table!.columnKeys[column] ?? "") ?? -1 : column;
   if (logicalRow < bounds.rowStart || logicalRow > bounds.rowEnd || logicalCol < bounds.columnStart || logicalCol > bounds.columnEnd) return null;
   // Repeated headers and fragment copies have the same logical identity.
   return `${bounds.grid}:${logicalRow}:${logicalCol}`;
 }
 /** Earlier rows may establish active row spans, but later rows cannot affect selected cells. */
 function scanRowCount(component: PlanComponent, bounds: Bounds): number {
-  const offset = bounds.origin ? rowOffset(component) : 0;
+  const offset = bounds.columns ? rowOffset(component) : 0;
   const start = Math.max(0, bounds.rowStart - offset);
   const end = Math.min(component.grid!.cells.length, bounds.rowEnd - offset + 1);
   return end > start ? end : 0;

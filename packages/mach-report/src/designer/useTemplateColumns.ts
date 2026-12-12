@@ -1,12 +1,11 @@
 import { computed, ref, watch, type Ref } from "vue";
 import type { ColumnVisual } from "../layout/column-visual";
 import {
-  resolveGridLayout,
   type ListComponent,
   type ReportTemplateDocument,
 } from "@agile-team/mach-report";
 import { inspectTemplateFieldUsage, type TemplateFieldUsage } from "../source/template-outline";
-import { setColumnHeaderAlignment, synchronizeColumnWidths } from "./column-appearance";
+import { columnHeaderCells, setColumnHeaderAlignments, synchronizeColumnWidths } from "./column-appearance";
 import type { TemplateHistoryAction } from "./history-actions";
 function columnAction(key: string): TemplateHistoryAction {
   switch (key) {
@@ -60,15 +59,7 @@ export function useTemplateColumns(
         "center",
     );
     if (list.headerGrid && valid()) {
-      for (const box of resolveGridLayout(list.headerGrid, list.widthMm, 100)
-        .cells) {
-        for (
-          let index = box.ci;
-          index < box.ci + (box.cell.colSpan ?? 1);
-          index++
-        )
-          styles[index] = box.cell.style?.align ?? "left";
-      }
+      columnHeaderCells(list).forEach(({ cell }, index) => { styles[index] = cell.style?.align ?? "left"; });
     }
     return styles;
   });
@@ -116,29 +107,22 @@ export function useTemplateColumns(
       | "hidden",
     value: string | boolean | ColumnVisual | undefined,
   ): void {
-    if (!canEdit()) return;
     const location = lists.value[selected.value];
-    if ((key === "widthMm" || key === "hidden") && location && draft.value.template.pages[location.pageIndex]?.flow) return;
-    const column = activeList.value?.columns[index];
+    if (!location || !canEdit()) return;
+    const list = location.component;
+    const column = list.columns[index];
     if (!column) return;
+    if ((key === "widthMm" || key === "hidden") && draft.value.template.pages[location.pageIndex]!.flow) return;
+    if (key === "hidden" && value === true && !list.columns.some((item, i) => i !== index && !item.hidden)) return;
     if (requestFieldChange(index, key, value)) return;
-    if (
-      key === "hidden" &&
-      value === true &&
-      !activeList.value?.columns.some(
-        (item, position) => position !== index && !item.hidden,
-      )
-    )
-      return;
-    assignColumnValue(column, key, value);
-    if (key === "header") updateMergedHeader(index, String(value));
-    if (key === "headerAlign")
-      updateMergedHeaderAlignment(
-        index,
-        value as "left" | "center" | "right" | "justify",
-      );
-    if (key === "widthMm") updateWidths();
-    changed(key === "header" ? `column:${location?.pageIndex}:${location?.componentIndex}:${index}:header` : undefined, columnAction(key));
+    if (key === "headerAlign") {
+      setColumnHeaderAlignments(list, [index], value as NonNullable<typeof column.headerAlign>);
+    } else {
+      assignColumnValue(column, key, value);
+      if (key === "header") updateMergedHeader(list, index, String(value));
+      if (key === "widthMm") synchronizeColumnWidths(draft.value.template.pages[location.pageIndex]!, list);
+    }
+    changed(key === "header" ? `column:${location.pageIndex}:${location.componentIndex}:${index}:header` : undefined, columnAction(key));
   }
   function requestFieldChange(index: number, key: string, value: unknown): boolean {
     if (key !== "field") return false;
@@ -158,18 +142,8 @@ export function useTemplateColumns(
     if (!column || column.field !== pending.before) return;
     column.field = pending.after; changed(undefined, "historyColumnField");
   }
-  function updateWidths(): void {
-    const target = lists.value[selected.value];
-    if (!target) return;
-    synchronizeColumnWidths(draft.value.template.pages[target.pageIndex]!, target.component);
-  }
-  function updateMergedHeader(index: number, text: string): void {
-    const list = activeList.value;
-    if (!list?.headerGrid) return;
-    const boxes = resolveGridLayout(list.headerGrid, list.widthMm, 100).cells;
-    const box = boxes
-      .filter(({ ci, cell }) => ci <= index && ci + (cell.colSpan ?? 1) > index)
-      .slice(-1)[0];
+  function updateMergedHeader(list: ListComponent, index: number, text: string): void {
+    const box = columnHeaderCells(list)[index];
     if (!box) return;
     Object.assign(box.cell, { text, rawText: text, value: text });
     list.columns
@@ -178,28 +152,20 @@ export function useTemplateColumns(
         item.header = text;
       });
   }
-  function updateMergedHeaderAlignment(
-    index: number,
-    align: "left" | "center" | "right" | "justify",
-  ): void {
-    const list = activeList.value;
-    if (list) setColumnHeaderAlignment(list, index, align);
-  }
-
   function alignColumns(
     target: "align" | "headerAlign",
     align: "auto" | "left" | "center" | "right" | "justify",
   ): void {
-    if (!canEdit() || (target === "headerAlign" && align === "auto")) return;
-    for (const index of selectedColumns.value) {
-      const column = activeList.value?.columns[index];
-      if (!column) continue;
-      Object.assign(column, { [target]: align });
-      if (target === "headerAlign")
-        updateMergedHeaderAlignment(
-          index,
-          align as "left" | "center" | "right" | "justify",
-        );
+    const list = activeList.value;
+    if (!list || !canEdit()) return;
+    if (target === "headerAlign") {
+      if (align === "auto") return;
+      setColumnHeaderAlignments(list, selectedColumns.value, align);
+    } else {
+      for (const index of selectedColumns.value) {
+        const column = list.columns[index];
+        if (column) column.align = align;
+      }
     }
     changed(undefined, "historyColumnAlignment");
   }

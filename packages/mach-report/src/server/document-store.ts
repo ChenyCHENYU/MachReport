@@ -4,6 +4,9 @@ import { snapshotReportJson } from "../schema/json-snapshot";
 import { controlled, throwIfAborted } from "./control";
 import type { PreparedReport } from "./types";
 import { validatePreparedMetadata } from "./prepared";
+import { ReportDocumentError } from "./document-error";
+
+export { ReportDocumentError } from "./document-error";
 
 export interface ReportDocumentManifest {
   scope: string; id: string; version: string;
@@ -27,9 +30,6 @@ export interface ReportDocumentStore {
   read(scope: string, id: string, signal?: AbortSignal): Promise<ReportDocumentManifest | undefined>;
   readPage(scope: string, id: string, version: string, index: number, signal?: AbortSignal): Promise<PlanPage | undefined>;
   remove(scope: string, id: string, version: string, signal?: AbortSignal): Promise<boolean>;
-}
-export class ReportDocumentError extends Error {
-  constructor(readonly code: "input" | "capacity" | "conflict" | "missing" | "closed", message: string) { super(message); this.name = "ReportDocumentError"; }
 }
 const documentFailures = {
   cancelled: { code: "cancelled", message: "报表文档生成已取消" },

@@ -240,10 +240,12 @@ describe("durable report jobs", () => {
       leaseMs: 100,
       heartbeatMs: 40,
       handlers: {
-        xlsx: () =>
-          new Promise<string>((resolve) => {
+        xlsx: async (_payload, context) => {
+          await context.reportProgress(95, 100);
+          return new Promise<string>((resolve) => {
             finish = resolve;
-          }),
+          });
+        },
       },
     });
     const b = createReportJobService({
@@ -256,15 +258,18 @@ describe("durable report jobs", () => {
     await a.submit(request);
     const old = a.runNext("same-worker");
     while (!finish) await tick();
+    expect((await a.get(request.scope, request.id))?.progress).toEqual({ completed: 95, total: 100 });
     now = 1101;
-    expect(await b.runNext("same-worker")).toMatchObject({
+    const replacement = await b.runNext("same-worker");
+    const rejected = expect(old).rejects.toMatchObject({ code: "lease" });
+    finish("late");
+    await rejected;
+    expect(replacement).toMatchObject({
       status: "completed",
       attempt: 2,
       result: "new-attempt",
     });
-    const rejected = expect(old).rejects.toMatchObject({ code: "lease" });
-    finish("late");
-    await rejected;
+    expect(replacement?.progress).toBeUndefined();
     expect((await b.get(request.scope, request.id))?.result).toBe(
       "new-attempt",
     );
@@ -378,6 +383,19 @@ describe("durable report jobs", () => {
     }
   });
 
+  it.each([
+    ["large text", () => "x".repeat(1_000_001), "result-budget"],
+    ["excess nodes", () => Array<number>(20_001).fill(0), "result-budget"],
+    ["non-finite number", () => Infinity, "input"],
+  ] as const)("preserves the failure category for handler results: %s", async (_name, xlsx, code) => {
+    const service = createReportJobService({ store: createMemoryReportJobStore(), handlers: { xlsx } });
+    await service.submit(request);
+    const result = await service.runNext("a");
+    expect(result).toMatchObject({ status: "failed", error: { code } });
+    expect(result?.result).toBeUndefined();
+    await service.close();
+  });
+
   it("rejects an oversized combined result as a terminal failure instead of a poison retry loop", async () => {
     const store = createMemoryReportJobStore();
     const service = createReportJobService({
@@ -394,6 +412,22 @@ describe("durable report jobs", () => {
     expect(failed?.lease).toBeUndefined();
     expect(await service.runNext("a")).toBeUndefined();
     await service.close();
+  });
+
+  it("propagates unrelated store errors with a matching name and capacity code", async () => {
+    const store = createMemoryReportJobStore();
+    const persist = store.compareAndSwap;
+    const fault = Object.assign(new Error("adapter failure"), { name: "ReportJobError", code: "capacity" });
+    store.compareAndSwap = async (scope, id, revision, next) => {
+      if (next.status === "completed") throw fault;
+      return persist(scope, id, revision, next);
+    };
+    const jobs = createReportJobService({ store, handlers: { xlsx: () => "ready" } });
+    try {
+      await jobs.submit(request);
+      await expect(jobs.runNext("worker")).rejects.toBe(fault);
+      expect((await jobs.get(request.scope, request.id))?.status).toBe("running");
+    } finally { await jobs.close(); }
   });
 
   it("records an internal heartbeat fault as a failure rather than user cancellation", async () => {

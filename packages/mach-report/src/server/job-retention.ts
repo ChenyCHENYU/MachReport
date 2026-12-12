@@ -41,9 +41,13 @@ export async function jobRequestHash(request: ReportJobRequest): Promise<string>
   const hash = await subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(hash), (item) => item.toString(16).padStart(2, "0")).join("");
 }
-export async function archiveJob(record: ReportJobRecord, expiresAt: number): Promise<ReportJobTombstone> {
+export function archiveJob(record: ReportJobRecord, expiresAt: number, availableBytes: number): Promise<{ value: ReportJobTombstone; bytes: number }> | undefined {
   if (!terminalJob(record)) throw new ReportJobError("input", "只能归档终态任务");
-  return { scope: record.scope, id: record.id, revision: record.revision, status: record.status as ReportJobTombstone["status"], createdAt: record.createdAt, updatedAt: record.updatedAt, attempt: record.attempt, requestHash: await jobRequestHash(record.request), expiresAt };
+  const value: ReportJobTombstone = { scope: record.scope, id: record.id, revision: record.revision, status: record.status as ReportJobTombstone["status"], createdAt: record.createdAt, updatedAt: record.updatedAt, attempt: record.attempt, requestHash: "", expiresAt };
+  // SHA-256 hex adds exactly 64 UTF-8 bytes. Check bounded metadata before reading the request.
+  const bytes = jobByteLength(value) + 64;
+  if (bytes > availableBytes) return;
+  return jobRequestHash(record.request).then(requestHash => ({ value: { ...value, requestHash }, bytes }));
 }
 export function validateJobTombstone(value: ReportJobTombstone): void {
   if (!value || !["completed", "failed", "cancelled"].includes(value.status) || !/^[a-f0-9]{64}$/.test(value.requestHash)) throw new ReportJobError("input", "任务幂等摘要无效");

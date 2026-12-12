@@ -179,14 +179,17 @@ export async function openFileReportJobStore(options: FileReportJobStoreOptions)
     return enqueue(async () => {
       const result = { archived: 0, expired: 0 };
       for (const [file, item] of state.tombstones) {
-        if (item.value.expiresAt > settings.now || result.expired >= settings.limit) continue;
+        if (result.expired >= settings.limit) break;
+        if (item.value.expiresAt > settings.now) continue;
         await fs.unlink(path.join(directory, file));
         state.tombstones.delete(file); state.tombstoneBytes -= item.bytes; result.expired++;
       }
       for (const [file, item] of state.records) {
-        if (!terminalJob(item.record) || item.record.updatedAt > settings.terminalBefore || result.archived + result.expired >= settings.limit) continue;
-        const value = await archiveJob(item.record, settings.now + settings.tombstoneRetentionMs), bytes = jobByteLength(value);
-        if (state.tombstones.size >= budget.maxTombstones || state.tombstoneBytes + bytes > budget.maxTombstoneBytes) break;
+        if (result.archived + result.expired >= settings.limit || state.tombstones.size >= budget.maxTombstones || state.tombstoneBytes >= budget.maxTombstoneBytes) break;
+        if (!terminalJob(item.record) || item.record.updatedAt > settings.terminalBefore) continue;
+        const candidate = archiveJob(item.record, settings.now + settings.tombstoneRetentionMs, budget.maxTombstoneBytes - state.tombstoneBytes);
+        if (!candidate) continue;
+        const { value, bytes } = await candidate;
         await write(file, serializeJobJson({ tombstone: value }), () => {
           state.tombstones.set(file, { value, bytes }); state.tombstoneBytes += bytes;
           state.records.delete(file); state.bytes -= item.bytes;

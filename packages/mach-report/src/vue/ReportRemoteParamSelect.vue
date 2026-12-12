@@ -14,6 +14,7 @@ const { query, options, loading, failed, waiting, missingLoader } = state;
 const m = computed(() => ({ ...PARAM_OPTIONS_MESSAGES, ...props.messages }));
 const multiple = computed(() => props.def.type === "multiSelect");
 const selected = computed(() => multiple.value ? parseReportParamSelection(props.value) ?? [] : [props.value]);
+const atLimit = computed(() => multiple.value && selected.value.length >= Math.min(props.def.maxItems ?? 100, 100));
 const shownOptions = computed(() => props.def.optionsSource ? options.value : (props.def.options ?? []).filter(option => `${option.label} ${option.value}`.toLocaleLowerCase().includes(query.value.toLocaleLowerCase())).slice(0, 100));
 const selectedLabels = new Map<string, string>();
 const display = computed(() => multiple.value ? selected.value.map(value => selectedLabels.get(value) ?? props.def.options?.find(option => option.value === value)?.label ?? value).join("、") : selectionLabel.value || props.value);
@@ -25,13 +26,15 @@ watch(() => props.value, () => { selectionLabel.value = ""; });
 watch(shownOptions, () => { active.value = 0; });
 watch(() => [props.def.field, props.def.optionsSource, JSON.stringify(props.def.options)], () => { selectedLabels.clear(); selectionLabel.value = ""; });
 watch(opened, value => { if (value) void nextTick(() => input.value?.focus()); });
+function optionDisabled(option: ReportParamOption): boolean {
+  return loading.value || (atLimit.value && !selected.value.includes(option.value));
+}
 function choose(option: ReportParamOption): void {
-  if (props.disabled || waiting.value || loading.value || failed.value) return;
+  if (props.disabled || waiting.value || failed.value || optionDisabled(option)) return;
   selectedLabels.set(option.value, option.label);
   for (const key of selectedLabels.keys()) if (key !== option.value && !selected.value.includes(key)) selectedLabels.delete(key);
   if (multiple.value) {
     const next = selected.value.includes(option.value) ? selected.value.filter(value => value !== option.value) : [...selected.value, option.value];
-    if (next.length > Math.min(props.def.maxItems ?? 100, 100)) return;
     emit("change", next.length ? formatReportParamSelection(next) : "");
   } else { emit("change", option.value); popup.close(); }
   void nextTick(() => { selectionLabel.value = option.label; input.value?.focus(); });
@@ -40,7 +43,11 @@ function search(event: Event): void {
   if ((event as InputEvent).isComposing) return;
   opened.value = true; query.value = (event.target as HTMLInputElement).value;
 }
-function open(): void { if (!props.disabled && !waiting.value && (!props.def.optionsSource || !missingLoader.value)) { query.value = ""; opened.value = true; } }
+function open(): void {
+  if (opened.value || props.disabled || waiting.value || (props.def.optionsSource && missingLoader.value)) return;
+  query.value = "";
+  opened.value = true;
+}
 function keyboard(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Escape") { if (opened.value) { event.preventDefault(); event.stopPropagation(); popup.close(); } return; }
@@ -52,20 +59,26 @@ function keyboard(event: KeyboardEvent): void {
   active.value = (active.value + (event.key === "ArrowDown" ? 1 : -1) + shownOptions.value.length) % shownOptions.value.length;
   void nextTick(() => panel.value?.querySelector<HTMLElement>(`[id="${listId.value}-${active.value}"]`)?.scrollIntoView?.({ block: "nearest" }));
 }
-function clear(): void { if (!props.disabled) { emit("change", ""); selectionLabel.value = ""; popup.close(); } }
+function clear(): void {
+  if (props.disabled) return;
+  emit("change", "");
+  selectionLabel.value = "";
+  popup.close();
+  input.value?.focus();
+}
 </script>
 <template>
   <div ref="root" class="mrp-remote-param">
     <div class="mrp-remote-control" :class="{ 'is-invalid': invalid }">
       <ReportIcon name="search" :size="14" />
       <input :id="id" ref="input" type="text" role="combobox" autocomplete="off" :value="opened ? query : display" :maxlength="256" :aria-labelledby="`${id}-label`" :aria-invalid="invalid || undefined" :aria-required="def.required || undefined" :aria-describedby="invalid ? `${id}-error` : waiting || def.optionsSource && missingLoader ? `${id}-remote-status` : undefined" aria-autocomplete="list" :aria-expanded="opened" :aria-controls="opened ? listId : undefined" :aria-activedescendant="opened && shownOptions.length ? `${listId}-${active}` : undefined" :disabled="disabled || waiting || !!def.optionsSource && missingLoader" :placeholder="def.placeholder ?? (messages.paramSelectPlaceholder ?? '请选择{label}').replace('{label}', def.label ?? def.field)" @click="open" @input="search" @compositionend="search" @keydown="keyboard" />
-      <button v-if="value" type="button" :aria-label="m.paramOptionsClear" :disabled="disabled" @click="clear"><ReportIcon name="close" :size="12" /></button>
+      <button v-if="value" type="button" :aria-label="m.paramOptionsClear" :disabled="disabled" @click.prevent="clear"><ReportIcon name="close" :size="12" /></button>
       <button v-else type="button" :aria-label="def.label ?? def.field" :disabled="disabled || waiting || !!def.optionsSource && missingLoader" @click="opened ? popup.close() : open()"><ReportIcon name="chevron-down" :size="12" /></button>
     </div>
     <small v-if="waiting || def.optionsSource && missingLoader" :id="`${id}-remote-status`" role="status">{{ status }}</small>
     <div v-if="opened" ref="panel" class="mrp-remote-options">
       <div :id="listId" role="listbox" :aria-label="def.label ?? def.field" :aria-busy="loading" :aria-multiselectable="multiple || undefined">
-        <button v-for="(option, index) in shownOptions" :id="`${listId}-${index}`" :key="option.value" type="button" role="option" tabindex="-1" :aria-selected="selected.includes(option.value)" :class="{ active: index === active }" :disabled="loading" @pointermove="active = index" @mousedown.prevent @click="choose(option)"><span><span v-if="multiple" aria-hidden="true" class="mrp-option-check">{{ selected.includes(option.value) ? "✓" : "" }}</span>{{ option.label }}</span><small v-if="option.label !== option.value">{{ option.value }}</small></button>
+        <button v-for="(option, index) in shownOptions" :id="`${listId}-${index}`" :key="option.value" type="button" role="option" tabindex="-1" :aria-selected="selected.includes(option.value)" :class="{ active: index === active }" :disabled="optionDisabled(option)" @pointermove="active = index" @mousedown.prevent @click="choose(option)"><span><span v-if="multiple" aria-hidden="true" class="mrp-option-check">{{ selected.includes(option.value) ? "✓" : "" }}</span>{{ option.label }}</span><small v-if="option.label !== option.value">{{ option.value }}</small></button>
       </div>
       <p v-if="status" role="status">{{ status }}<button v-if="failed" type="button" @click="state.request">{{ messages.retry }}</button></p>
     </div>

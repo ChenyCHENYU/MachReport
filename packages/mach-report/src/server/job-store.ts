@@ -1,3 +1,5 @@
+import { JobJsonLimitError, ReportJobError } from "./job-errors";
+export { ReportJobError } from "./job-errors";
 import { archiveJob, jobByteLength, jobChargedBytes, jobStoreBudget, pruneSettings, terminalJob, type ReportJobPruneOptions, type ReportJobPruneResult, type ReportJobStoreBudgetOptions, type ReportJobTombstone } from "./job-retention";
 export type { ReportJobPruneOptions, ReportJobPruneResult, ReportJobStoreBudgetOptions, ReportJobTombstone } from "./job-retention";
 export type ReportJobJson = null | boolean | number | string | ReportJobJson[] | { [key: string]: ReportJobJson };
@@ -23,9 +25,6 @@ export interface ReportJobStore {
   prune?(options: ReportJobPruneOptions): Promise<ReportJobPruneResult>;
   compareAndSwap(scope: string, id: string, expectedRevision: number | null, next: ReportJobRecord): Promise<boolean>;
 }
-export class ReportJobError extends Error {
-  constructor(readonly code: "input" | "conflict" | "missing" | "lease" | "closed" | "capacity", message: string) { super(message); this.name = "ReportJobError"; }
-}
 export function checkJobIdentity(scope: string, id: string): void {
   if (typeof scope !== "string" || !scope.trim() || scope.length > 256 || typeof id !== "string" || id !== id.trim() || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id)) throw new ReportJobError("input", "任务范围应非空，ID应为1–128位安全标识");
 }
@@ -50,8 +49,8 @@ export function serializeJobJson(value: unknown, budget: { maxNodes?: number; ma
   let nodes = 0, characters = 0;
   const ancestors = new Set<object>();
   function visit(item: unknown, depth: number): ReportJobJson {
-    if (++nodes > maxNodes || depth > 32) throw new ReportJobError("input", "任务数据超过节点或深度预算");
-    if (typeof item === "string") { characters += item.length; if (characters > maxCharacters) throw new ReportJobError("input", "任务文本超过预算"); return item; }
+    if (++nodes > maxNodes || depth > 32) throw new JobJsonLimitError("任务数据超过节点或深度预算");
+    if (typeof item === "string") { characters += item.length; if (characters > maxCharacters) throw new JobJsonLimitError("任务文本超过预算"); return item; }
     if (item === null || typeof item === "boolean" || typeof item === "number" && Number.isFinite(item)) return item;
     if (!item || typeof item !== "object" || ancestors.has(item)) throw new ReportJobError("input", "任务只允许无循环的有限 JSON 值");
     const array = Array.isArray(item), keys = containerKeys(item);
@@ -59,7 +58,7 @@ export function serializeJobJson(value: unknown, budget: { maxNodes?: number; ma
     const result: Record<string, ReportJobJson> = Object.create(null);
     for (const key of keys) {
       characters += key.length;
-      if (characters > maxCharacters) throw new ReportJobError("input", "任务文本超过预算");
+      if (characters > maxCharacters) throw new JobJsonLimitError("任务文本超过预算");
       result[key] = visit(propertyValue(item, key), depth + 1);
     }
     ancestors.delete(item);
@@ -67,7 +66,7 @@ export function serializeJobJson(value: unknown, budget: { maxNodes?: number; ma
     return result;
   }
   const result = JSON.stringify(visit(value, 0));
-  if (result.length > maxCharacters) throw new ReportJobError("input", "任务序列化数据超过字符预算");
+  if (result.length > maxCharacters) throw new JobJsonLimitError("任务序列化数据超过字符预算");
   return result;
 }
 export function cloneJob<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
@@ -113,14 +112,17 @@ export function createMemoryReportJobStore(options: ReportJobStoreBudgetOptions 
       return enqueue(async () => {
         const result = { archived: 0, expired: 0 };
         for (const [identity, value] of tombstones) {
-          if (value.expiresAt > settings.now || result.expired >= settings.limit) continue;
+          if (result.expired >= settings.limit) break;
+          if (value.expiresAt > settings.now) continue;
           tombstones.delete(identity); tombstoneBytes -= jobByteLength(value); result.expired++;
         }
         for (const [identity, record] of records) {
-          if (!terminalJob(record) || record.updatedAt > settings.terminalBefore || result.archived + result.expired >= settings.limit) continue;
-          const value = await archiveJob(record, settings.now + settings.tombstoneRetentionMs), size = jobByteLength(value);
-          if (tombstones.size >= budget.maxTombstones || tombstoneBytes + size > budget.maxTombstoneBytes) break;
-          tombstones.set(identity, value); tombstoneBytes += size;
+          if (result.archived + result.expired >= settings.limit || tombstones.size >= budget.maxTombstones || tombstoneBytes >= budget.maxTombstoneBytes) break;
+          if (!terminalJob(record) || record.updatedAt > settings.terminalBefore) continue;
+          const candidate = archiveJob(record, settings.now + settings.tombstoneRetentionMs, budget.maxTombstoneBytes - tombstoneBytes);
+          if (!candidate) continue;
+          const { value, bytes: archivedBytes } = await candidate;
+          tombstones.set(identity, value); tombstoneBytes += archivedBytes;
           records.delete(identity); bytes -= jobChargedBytes(record, budget); result.archived++;
         }
         return result;

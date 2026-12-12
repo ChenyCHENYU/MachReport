@@ -17,6 +17,44 @@ function host(initial: Record<string, string> = {}, definitions = defs, loadOpti
   return { wrapper, values };
 }
 describe("native compound query inputs", () => {
+  it("keeps the search when repositioning the caret and returns focus after clearing", async () => {
+    const { wrapper, values } = host({ plants: '["002"]' });
+    try {
+      const input = wrapper.get<HTMLInputElement>('[role="combobox"]');
+      await input.trigger("click");
+      await input.setValue("甲厂");
+      await input.trigger("click");
+      expect(input.element.value).toBe("甲厂");
+      expect(wrapper.findAll('[role="option"]')).toHaveLength(1);
+      await input.trigger("keydown", { key: "Escape" });
+      const clear = wrapper.get<HTMLButtonElement>('.mrp-remote-control button');
+      clear.element.focus();
+      await clear.trigger("click");
+      expect(values.value.plants).toBe("");
+      expect(document.activeElement).toBe(input.element);
+      expect(input.attributes("aria-expanded")).toBe("false");
+    } finally { wrapper.unmount(); }
+  });
+  it("disables new selections at the limit while allowing an over-limit prefill to be corrected", async () => {
+    const { wrapper, values } = host({ plants: '["a,b","002","c"]' }, [{ ...defs[0]!, maxItems: 1 }]);
+    try {
+      const input = wrapper.get('[role="combobox"]');
+      await input.trigger("click");
+      const options = wrapper.findAll<HTMLButtonElement>('[role="option"]');
+      await options[2]!.trigger("click");
+      expect(values.value.plants).toBe('["a,b","002"]');
+      expect(options[2]!.element.disabled).toBe(true);
+      await input.trigger("keydown", { key: "ArrowUp" });
+      await input.trigger("keydown", { key: "Enter" });
+      expect(values.value.plants).toBe('["a,b","002"]');
+      await options[0]!.trigger("click");
+      expect(options[2]!.element.disabled).toBe(true);
+      await options[1]!.trigger("click");
+      expect(options[2]!.element.disabled).toBe(false);
+      await options[2]!.trigger("click");
+      expect(values.value.plants).toBe('["c"]');
+    } finally { wrapper.unmount(); }
+  });
   it("searches static choices, toggles independent selected values and respects maximum item count", async () => {
     const { wrapper, values } = host();
     const input = wrapper.get('[role="combobox"]'); await input.trigger("click"); await flushPromises();

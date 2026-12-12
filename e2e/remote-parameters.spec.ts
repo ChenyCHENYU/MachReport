@@ -16,6 +16,8 @@ test("远程参数：加载反馈、搜索与输入法确认，联动清空后�
   await area.fill("连");
   const cc = page.getByRole("option", { name: /一厂 · 连铸区域/ });
   await expect(cc).toBeVisible();
+  await area.click();
+  await expect(area).toHaveValue("连");
   await area.dispatchEvent("keydown", { key: "Enter", isComposing: true });
   await expect(area).toHaveAttribute("aria-expanded", "true");
   await area.press("Enter");
@@ -25,6 +27,10 @@ test("远程参数：加载反馈、搜索与输入法确认，联动清空后�
   await page.getByRole("button", { name: "查 询", exact: true }).click();
   await expect(page.getByLabel("已查询参数")).toContainText('"area":"A-CC"');
   await expect(page.getByLabel("已查询参数")).toContainText('"station":"A-CC-01"');
+  await station.locator("..").getByRole("button", { name: "清除选择" }).click();
+  await expect(station).toBeFocused();
+  await expect(station).toHaveValue("");
+  await expect(station).toHaveAttribute("aria-expanded", "false");
   await plant.selectOption("B");
   await expect(area).toHaveValue("");
   await expect(station).toBeDisabled();

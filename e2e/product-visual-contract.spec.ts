@@ -62,6 +62,10 @@ for (const dark of [false, true]) {
     await expect(batch.locator('[data-mr-control="batch-width"]')).toHaveAttribute("placeholder", "混合值");
     await batch.locator('[data-mr-control="batch-width"]').fill("40");
     await batch.locator('[data-mr-control="batch-bold"]').selectOption("true");
+    await batch.getByRole("combobox", { name: "值格式" }).selectOption("date");
+    const pattern = batch.getByRole("textbox", { name: "日期格式" });
+    await expect(pattern).toHaveAttribute("placeholder", "YYYY-MM-DD");
+    await pattern.fill("YYYY/MM/DD");
     await expect(apply).toBeEnabled(); await expectContained(apply, root.locator(".mr-designer-directory"));
     const controls = await batch.locator("input,select").evaluateAll(elements => elements.map(element => { const box = element.getBoundingClientRect(), style = getComputedStyle(element); return { tag: element.tagName, control: element.getAttribute("data-mr-control"), width: box.width, height: box.height, minHeight: style.minHeight, declaredHeight: style.height, appearance: style.appearance, padding: style.padding, lineHeight: style.lineHeight, fontSize: style.fontSize }; }));
     for (const control of controls) { expect(control.height, JSON.stringify(control)).toBeGreaterThanOrEqual(24); expect(control.height).toBeLessThanOrEqual(36); expect(control.width).toBeGreaterThan(80); }

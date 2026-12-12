@@ -9,7 +9,7 @@ const props = defineProps<{ list: ListComponent; indices: number[]; headerAlignm
 const m = computed(() => ({ ...TEMPLATE_EDITOR_MESSAGES, ...props.messages }));
 const columns = computed(() => props.indices.flatMap(index => props.list.columns[index] ?? []));
 const headerByColumn = computed(() => new Map(props.list.columns.map((column, index) => [column, props.headerAlignments[index] ?? "center"])));
-const initial = () => ({ width: "", align: "", headerAlign: "", format: "", digits: "", thousands: "", bold: "", italic: "" });
+const initial = () => ({ width: "", align: "", headerAlign: "", format: "", digits: "", pattern: "", thousands: "", bold: "", italic: "" });
 const edits = reactive(initial());
 watch(() => props.list, () => Object.assign(edits, initial()));
 watch(() => props.indices.join(","), () => Object.assign(edits, initial()));
@@ -18,6 +18,7 @@ const states = computed(() => ({
   align: commonColumnValue(columns.value, column => bodyAlignment(column, props.list)),
   headerAlign: commonColumnValue(columns.value, column => headerByColumn.value.get(column) ?? "center"),
   format: commonColumnValue(columns.value, column => column.format?.kind ?? "natural"),
+  pattern: commonColumnValue(columns.value, column => column.format?.kind === "date" ? column.format.pattern ?? "YYYY-MM-DD" : "YYYY-MM-DD"),
   digits: commonColumnValue(columns.value, column => column.format && column.format.kind !== "date" ? column.format.digits : undefined),
   thousands: commonColumnValue(columns.value, column => column.format?.kind === "number" && column.format.thousands === true),
   bold: commonColumnValue(columns.value, column => column.style?.bold === true),
@@ -44,6 +45,7 @@ function buildPatch(): ColumnBatchPatch {
   if (edits.align) patch.align = edits.align as ListColumn["align"];
   if (edits.headerAlign) patch.headerAlign = edits.headerAlign as ListColumn["headerAlign"];
   if (edits.format === "natural") patch.format = null;
+  if (edits.format === "date") patch.format = edits.pattern.trim() ? { kind: "date", pattern: edits.pattern } : { kind: "date" };
   if (numericFormat.value) patch.format = { kind: edits.format as "number" | "percent", ...(edits.digits === "" ? {} : { digits: Number(edits.digits) }) };
   if (edits.format === "number" && edits.thousands !== "") patch.thousands = edits.thousands === "true";
   if (edits.bold !== "") patch.bold = edits.bold === "true";
@@ -59,7 +61,8 @@ function submit(): void { if (!props.disabled && !invalid.value && dirty.value &
       <label>{{ m.batchBody }}<select v-model="edits.align" data-mr-control="batch-align" :aria-label="m.batchBody"><option value="">{{ keep('align') }}</option><option v-for="(label, value) in alignments" :key="value" :value="value">{{ label }}</option></select></label>
       <label>{{ m.batchHeader }}<select v-model="edits.headerAlign" data-mr-control="batch-header-align" :aria-label="m.batchHeader"><option value="">{{ keep('headerAlign') }}</option><template v-for="(label, value) in alignments" :key="value"><option v-if="value !== 'auto'" :value="value">{{ label }}</option></template></select></label>
       <label>{{ m.width }}<input v-model="edits.width" data-mr-control="batch-width" type="number" min="0.1" step="0.5" :aria-label="m.width" :placeholder="current('width')" :disabled="flow" :title="flow ? m.flowLayout : keep('width')" /></label>
-      <label>{{ m.valueFormat }}<select v-model="edits.format" data-mr-control="batch-format" :aria-label="m.valueFormat"><option value="">{{ keep('format') }}</option><option value="natural">{{ m.naturalFormat }}</option><option value="number">{{ m.numberFormat }}</option><option value="percent">{{ m.percentFormat }}</option></select></label>
+      <label>{{ m.valueFormat }}<select v-model="edits.format" data-mr-control="batch-format" :aria-label="m.valueFormat"><option value="">{{ keep('format') }}</option><option v-for="(label, value) in formats" :key="value" :value="value">{{ label }}</option></select></label>
+      <label v-if="edits.format === 'date'">{{ m.datePattern }}<input v-model="edits.pattern" data-mr-control="batch-date-pattern" :aria-label="m.datePattern" :placeholder="current('pattern')" /></label>
       <label v-if="numericFormat">{{ m.decimalPlaces }}<input v-model="edits.digits" data-mr-control="batch-digits" type="number" min="0" max="100" step="1" :aria-label="m.decimalPlaces" :placeholder="current('digits')" /></label>
       <label v-if="edits.format === 'number'">{{ m.thousands }}<select v-model="edits.thousands" data-mr-control="batch-thousands" :aria-label="m.thousands"><option value="">{{ keep('thousands') }}</option><option value="true">{{ m.batchEnabled }}</option><option value="false">{{ m.batchDisabled }}</option></select></label>
       <label>{{ m.fontBold }}<select v-model="edits.bold" data-mr-control="batch-bold" :aria-label="m.fontBold"><option value="">{{ keep('bold') }}</option><option value="true">{{ m.batchEnabled }}</option><option value="false">{{ m.batchDisabled }}</option></select></label>

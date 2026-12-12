@@ -35,6 +35,21 @@ it("changes only requested attributes and retains merged-header, hidden, natural
   expect(fixed.template.pages[0]!.widthMm).toBe(fixedPageWidth);
   expect(listOf(fixed).widthMm).toBe(fixedListWidth);
 });
+it("resolves a multi-row header once per batch and updates only the selected leaf groups", () => {
+  const doc = fixture(), list = listOf(doc);
+  list.columns = Array.from({ length: 160 }, (_, i) => ({ header: String(i), field: `f${i}`, widthMm: 20 }));
+  const rows = [[{ text: "总组", colSpan: 160 }], Array.from({ length: 80 }, (_, i) => ({ text: String(i), colSpan: 2 }))];
+  let reads = 0;
+  list.headerGrid = { get cells() { reads++; return rows; }, colWidthsMm: list.columns.map(c => c.widthMm) };
+  const indices = Array.from({ length: 157 }, (_, i) => i);
+  applyColumnBatch(doc, 0, 0, indices, { headerAlign: "right" }, "invalid");
+  expect(reads).toBe(1);
+  expect(rows[0]![0]).not.toHaveProperty("style");
+  expect(rows[1]![78]).toHaveProperty("style.align", "right");
+  expect(rows[1]![79]).not.toHaveProperty("style");
+  expect(list.columns[157]!.headerAlign).toBe("right");
+  expect(list.columns[158]!.headerAlign).toBeUndefined();
+});
 it("rejects flow geometry and stale indices before modifying any selected column", () => {
   const doc = fixture();
   doc.template.pages[0]!.flow = { bands: [] };
@@ -68,6 +83,27 @@ it("stages mixed settings and applies many columns as one undoable transaction",
   editor.undo(); expect(JSON.stringify(editor.draft.value)).toBe(before);
   expect(editor.canUndo.value).toBe(false);
   editor.redo(); expect(JSON.stringify(editor.draft.value)).toBe(after);
+});
+it("applies date formats to selected fields and preserves existing patterns when the pattern is blank", async () => {
+  const doc = fixture(), list = listOf(doc);
+  list.columns[0]!.format = { kind: "date", pattern: "MM/DD" };
+  const wrapper = mount(ColumnBatchEditor, { props: { list, indices: [0, 1], headerAlignments: [], apply: (patch: ColumnBatchPatch) => {
+    applyColumnBatch(doc, 0, 0, [0, 1], patch, "invalid");
+    return true;
+  } } });
+  wrappers.push(wrapper);
+  const selector = wrapper.get('[data-mr-control="batch-format"]');
+  const submit = wrapper.get('[data-mr-control="batch-apply"]');
+  await selector.setValue("date");
+  expect(wrapper.get('[data-mr-control="batch-date-pattern"]').attributes("placeholder")).toBe("混合值");
+  await submit.trigger("click");
+  expect(list.columns[0]!.format).toEqual({ kind: "date", pattern: "MM/DD" });
+  expect(list.columns[1]!.format).toEqual({ kind: "date" });
+  await selector.setValue("date");
+  await wrapper.get('[data-mr-control="batch-date-pattern"]').setValue("YYYY/MM/DD hh:mm");
+  await submit.trigger("click");
+  expect(list.columns.slice(0, 2).map(column => column.format?.kind === "date" && column.format.pattern)).toEqual(["YYYY/MM/DD hh:mm", "YYYY/MM/DD hh:mm"]);
+  expect(list.columns[2]!.format).toBeUndefined();
 });
 it("blocks invalid precision and readonly edits without creating history", async () => {
   let calls = 0;

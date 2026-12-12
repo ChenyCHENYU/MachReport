@@ -179,12 +179,27 @@ if (analytics.aggregateRows([{ n: "0.10" }, { n: "0.20" }], { op: "sum", field: 
 if ([...core.paginateTemplatePages(tableTemplate, { detail: [{ name: "Item", qty: 0 }] })].length !== core.countTemplatePages(tableTemplate, { detail: [{ name: "Item", qty: 0 }] })) throw new Error("Incremental pagination mismatch");
 const reviewed = await server.reviewReportPublication(document, { fixtures: [{ name: "sample", datasets: { detail: [{ name: "Item", qty: 0 }] } }], formats: ["xlsx"], digest: nodeServer.reportArtifactSha256 });
 if (!reviewed.ok || reviewed.artifacts[0]?.digest?.length !== 64) throw new Error("Packed publication gate failed");
-const durable = await nodeServer.openFileReportJobStore({ directory: ${JSON.stringify(resolve(scratch, "durable"))} });
-const jobs = server.createReportJobService({ store: durable, handlers: { test: () => ({ artifactId: "saved" }) } });
-await jobs.submit({ scope: "consumer", id: "one", kind: "test", payload: { value: 0 } });
-await jobs.runNext("worker");
-if ((await jobs.get("consumer", "one"))?.status !== "completed") throw new Error("Packed durable job adapter failed");
-await jobs.close(); await durable.close();
+const durable = await nodeServer.openFileReportJobStore({ directory: typeof require === "function" ? "durable-cjs" : "durable-esm", maxResultBytes: 32 });
+const assert = await import("node:assert/strict");
+await assert.rejects(nodeServer.openFileReportDocumentStore({ directory: "invalid-document", maxDocuments: 0 }),
+  error => error instanceof server.ReportDocumentError && error.code === "input");
+await assert.rejects(nodeServer.openFileReportJobStore({ directory: "invalid-job", maxRecords: 0 }),
+  error => error instanceof server.ReportJobError && error.code === "input");
+try {
+  for (const [scope, service] of [["same-format", server], ["mixed-format", alternateServer]]) {
+    const jobs = service.createReportJobService({ store: durable, handlers: { test: () => ({ artifactId: "saved" }), large: () => "x".repeat(64) } });
+    try {
+      await jobs.submit({ scope, id: "one", kind: "test", payload: { value: 0 } });
+      await jobs.runNext("worker");
+      assert.equal((await jobs.get(scope, "one"))?.status, "completed");
+      await jobs.submit({ scope, id: "two", kind: "large", payload: null });
+      await jobs.runNext("worker");
+      const failedJob = await jobs.get(scope, "two");
+      assert.equal(failedJob?.status, "failed");
+      assert.equal(failedJob.error?.code, "result-budget");
+    } finally { await jobs.close(); }
+  }
+} finally { await durable.close(); }
 if (typeof designer.ExcelBindingWizard !== "object" || typeof designer.TemplateReviewPanel !== "object" || typeof designer.RuleEditor !== "object" || typeof xlsx.inspectExcelWorkbook !== "function" || typeof xlsx.createExcelBindingDocument !== "function") throw new Error("Missing designer/binding public API");
 const executor = nodeServer.createNodeReportExecutor({ filename: new URL("./worker-fixture.mjs", import.meta.url) });
 const isolated = await executor.prepare({ reportIds: ["worker"] });
@@ -197,8 +212,8 @@ if (isolatedPdf.bytes[0] !== 37 || isolatedExcel.bytes[0] !== 0x50 || isolatedPd
   const esmImports = Object.entries(entries).map(([name, path]) => `import * as ${name} from "@agile-team/mach-report${path}";`).join("\n");
   const cjsImports = Object.entries(entries).map(([name, path]) => `const ${name} = require("@agile-team/mach-report${path}");`).join("\n");
   writeFileSync(resolve(scratch, "worker-fixture.mjs"), `import { createTableTemplate } from "@agile-team/mach-report"; import { createReportRuntime } from "@agile-team/mach-report/server"; import { serveNodeReportWorker } from "@agile-team/mach-report/server/node"; serveNodeReportWorker(createReportRuntime({ reports: { worker: { template: createTableTemplate({ columns: [{ header: "ID", field: "id" }] }), datasets: { detail: [{ id: "0001" }] } } } }));`);
-  writeFileSync(resolve(scratch, "smoke.mjs"), `${esmImports}\nimport * as nodeStream from "node:stream";\n${runtime}`);
-  writeFileSync(resolve(scratch, "smoke.cjs"), `${cjsImports}\nconst nodeStream = require("node:stream");\n(async () => {${runtime.replace('new URL("./worker-fixture.mjs", import.meta.url)', 'require("node:path").resolve(__dirname, "worker-fixture.mjs")')}})().catch(error => { console.error(error); process.exitCode = 1; });`);
+  writeFileSync(resolve(scratch, "smoke.mjs"), `${esmImports}\nimport * as nodeStream from "node:stream";\nimport { createRequire } from "node:module";\nconst alternateServer = createRequire(import.meta.url)("@agile-team/mach-report/server");\n${runtime}`);
+  writeFileSync(resolve(scratch, "smoke.cjs"), `${cjsImports}\nconst nodeStream = require("node:stream");\n(async () => {const alternateServer = await import("@agile-team/mach-report/server");\n${runtime.replace('new URL("./worker-fixture.mjs", import.meta.url)', 'require("node:path").resolve(__dirname, "worker-fixture.mjs")')}})().catch(error => { console.error(error); process.exitCode = 1; });`);
   run(process.execPath, ["--pending-deprecation", "smoke.mjs"]);
   run(process.execPath, ["--pending-deprecation", "smoke.cjs"]);
 

@@ -144,4 +144,29 @@ describe("bounded durable task lifecycle", () => {
     expect((await service.get(input.scope, "two"))?.status).toBe("completed");
     await service.close();
   });
+  it.each(["memory", "file"] as const)("archives the smaller eligible job when the first fingerprint cannot fit (%s)", async kind => {
+    const directory = await mkdtemp(path.join(tmpdir(), "report-prune-fit-"));
+    const budget = { maxTombstoneBytes: 290, maxRecords: 2 };
+    const fileStore = kind === "file" ? await openFileReportJobStore({ directory, ...budget }) : undefined;
+    const store = fileStore ?? createMemoryReportJobStore(budget);
+    const service = createReportJobService({ store, now: () => 1000, handlers: { export: () => null } });
+    const long = { ...input, scope: "long".repeat(60) };
+    try {
+      for (const request of [long, input]) {
+        await service.submit(request);
+        await service.runNext("worker");
+      }
+      const digest = vi.fn((_algorithm: string, bytes: Uint8Array) => createHash("sha256").update(bytes).digest());
+      vi.stubGlobal("crypto", { subtle: { digest } });
+      expect(await service.prune({ terminalBefore: 1000, limit: 1 })).toEqual({ archived: 1, expired: 0 });
+      expect(digest).toHaveBeenCalledTimes(1);
+      expect(await service.submit(input)).toMatchObject({ archived: true, status: "completed" });
+      expect((await service.get(long.scope, long.id))?.status).toBe("completed");
+      expect(await service.submit({ ...input, id: "new" })).toMatchObject({ status: "queued" });
+    } finally {
+      await service.close();
+      await fileStore?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
