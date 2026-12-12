@@ -106,3 +106,26 @@ test("宿主全局CSS不改变报表几何/字形，合并格与HTML打印回读
   await testInfo.attach("host-style-geometries.json", { body: JSON.stringify(result, null, 2), contentType: "application/json" });
   await testInfo.attach("host-style-preview.png", { body: await page.screenshot(), contentType: "image/png" });
 });
+
+test("宽表样式在宿主限制内联 style 属性时仍可显示原有几何", async ({ page }) => {
+  await page.goto("http://localhost:8610");
+  const sourceUrl = `/@fs${fileURLToPath(new URL("../packages/mach-report/src/index.ts", import.meta.url))}`;
+  const result = await page.evaluate(async url => {
+    const { createPageViewportRenderer } = await import(url) as typeof import("../packages/mach-report/src/index");
+    const restriction = document.createElement("meta");
+    restriction.httpEquiv = "Content-Security-Policy";
+    restriction.content = "style-src-attr 'none'";
+    document.head.append(restriction);
+    const view = createPageViewportRenderer({ layout: "wide", pageWidthMm: 200, pageHeightMm: 100,
+      components: [{ kind: "rect", leftMm: 0, topMm: 0, widthMm: 200, heightMm: 10,
+        grid: { cells: [[{ text: "A" }, { text: "B" }]] } }] }, 96, {}, document);
+    document.body.append(view.element);
+    view.update({ leftMm: 0, topMm: 0, widthMm: 200, heightMm: 100 });
+    const cells = view.element.querySelectorAll("td");
+    const style = (selector: string) => getComputedStyle(view.element.querySelector(selector)!);
+    return { width: cells[1]!.getBoundingClientRect().width, position: style("td").position,
+      payload: style(".mr-cell-content").display, edge: style(".mr-grid-edge").pointerEvents };
+  }, sourceUrl);
+  expect(result.width).toBeCloseTo(100 * 96 / 25.4, 1);
+  expect(result).toMatchObject({ position: "absolute", payload: "flex", edge: "none" });
+});

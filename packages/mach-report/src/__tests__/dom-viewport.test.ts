@@ -25,6 +25,30 @@ function withTextEdits(before: PlanPage, edits: ReadonlyArray<readonly [number, 
   return { ...before, components: [title!, { ...body!, grid: { ...grid, cells: [row] } }] };
 }
 describe("two-dimensional preview window", () => {
+  it("shares only empty styled prototypes across repeated list rows and re-entry", () => {
+    const input = editFixture(), firstRow = input.components[1]!;
+    const second = structuredClone(firstRow);
+    second.topMm = 30;
+    second.grid!.cells[0]![0]!.text = "second";
+    input.components.push(second);
+    const renderer = createPageViewportRenderer(input, 96, {}, document);
+    const window = { leftMm: 0, topMm: 0, widthMm: 60, heightMm: 60 };
+    renderer.update(window);
+    const visible = () => [...renderer.element.querySelectorAll<HTMLElement>('td[data-mr-column-index="0"]')];
+    const [a, b] = visible();
+    expect(a!.textContent).toBe("C0");
+    expect(b!.textContent).toBe("second");
+    a!.classList.add("custom");
+    a!.setAttribute("aria-selected", "true");
+    a!.style.position = "sticky";
+    a!.querySelector(".mr-cell-content")!.append(document.createElement("input"));
+    renderer.update({ ...window, leftMm: 2400 });
+    renderer.update(window);
+    expect(visible().map(cell => cell.textContent)).toEqual(["C0", "second"]);
+    expect(renderer.element.querySelector("input,.custom,[aria-selected]")).toBeNull();
+    for (const cell of visible()) expect(cell.style.position).toBe("absolute");
+  });
+
   it("retains overlapping strokes and matches a fresh window after reverse scrolling and leaving the grid", () => {
     const input = editFixture();
     input.components[1]!.grid!.cells[0]![10]!.style = { borderColor: "#158040", lineWidthPt: 2 };

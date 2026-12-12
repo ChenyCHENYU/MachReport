@@ -17,7 +17,10 @@ import { bindWindowTextDelta } from "./preview-grid-delta";
 import type { ReportViewport } from "./viewport-index";
 export type { ReportViewport } from "./viewport-index";
 
-const viewportContexts = new WeakMap<RenderOptions, ReturnType<typeof createDomViewportContext>>();
+const viewportContexts = new WeakMap<RenderOptions, {
+  context: ReturnType<typeof createDomViewportContext>;
+  styles: WindowGridStyles;
+}>();
 import { gridCellAlignment, resolveGridCellStyle } from "./cell-style";
 import { DEFAULT_FONT_FAMILY, DEFAULT_TEXT_COLOR } from "../defaults";
 import { reportOutputDiagnostics, type OutputDiagnosticOptions } from "../output/capabilities";
@@ -91,9 +94,7 @@ class StyleBag {
   }
   toString(): string {
     let css = "";
-    for (const [prop, value] of this.props) {
-      css += `${prop}:${value};`;
-    }
+    for (const [prop, value] of this.props) css += `${css ? " " : ""}${prop}: ${value};`;
     return css;
   }
   applyTo(el: HTMLElement): void {
@@ -105,6 +106,46 @@ class StyleBag {
 /** Reset only renderer-owned nodes; host element selectors cannot change report geometry. */
 function elementStyle(display: string, reset = "unset"): StyleBag {
   return new StyleBag().add("all", reset).add("display", display).add("box-sizing", "border-box");
+}
+
+const cssomOnly = new WeakSet<Document>();
+// WebKit expands CSSOM "all: unset" to thousands of characters per node. Keep a
+// bounded set of empty, styled prototypes local to one windowed page. Addresses,
+// content, selection, frozen styles and listeners are added only to the copies.
+class WindowGridStyles {
+  private readonly samples = new Map<string, HTMLElement>();
+  private checked = false;
+
+  create(doc: Document, tag: "td" | "div", css: string): HTMLElement {
+    const key = tag + css;
+    const sample = this.samples.get(key);
+    if (sample) return sample.cloneNode(false) as HTMLElement;
+    const element = doc.createElement(tag);
+    if (cssomOnly.has(doc)) { element.style.cssText = css; return element; }
+    element.setAttribute("style", css);
+    if (!this.checked) {
+      this.checked = true;
+      // Every grid style declares display. Keep the original CSSOM path in hosts
+      // that ignore style attributes, without probing again on subsequent pages.
+      if (!element.style.display) {
+        cssomOnly.add(doc);
+        element.style.cssText = css;
+        return element;
+      }
+    }
+    if (this.samples.size < 256) {
+      this.samples.set(key, element);
+      return element.cloneNode(false) as HTMLElement;
+    }
+    return element;
+  }
+}
+
+function gridElement<T extends "td" | "div">(doc: Document, tag: T, bag: StyleBag, styles?: WindowGridStyles): HTMLElementTagNameMap[T] {
+  if (styles) return styles.create(doc, tag, bag.toString()) as HTMLElementTagNameMap[T];
+  const node = doc.createElement(tag);
+  bag.applyTo(node);
+  return node;
 }
 
 function applyTypography(bag: StyleBag, s: ComponentStyle, dpi: number): void {
@@ -152,15 +193,10 @@ function renderGridCell(
   paddingMm: number,
   dpi: number,
   options: RenderOptions & { [EMBEDDED_GRID]?: boolean },
-  doc: Document
+  doc: Document,
+  styles?: WindowGridStyles
 ): HTMLElement {
   const cell = box.cell;
-  const cellEl = doc.createElement("td");
-  cellEl.className = classOf("cell", options);
-  if (!options[EMBEDDED_GRID]) setDomCellAddress(cellEl, box.ri, box.ci);
-  cellEl.setAttribute("role", comp.table?.role === "header" ? "columnheader" : "cell");
-  if (cell.colSpan) cellEl.colSpan = cell.colSpan;
-  if (cell.rowSpan) cellEl.rowSpan = cell.rowSpan;
   const style = resolveGridCellStyle(comp.style, cell);
   const cellBag = elementStyle("block")
     .add("position", "absolute")
@@ -171,7 +207,12 @@ function renderGridCell(
     .add("opacity", cell.style?.opacity != null ? String(cell.style.opacity) : undefined)
     .add("transform", cell.style?.rotateDeg ? `rotate(${cell.style.rotateDeg}deg)` : undefined);
   applyTypography(cellBag, style, dpi);
-  cellBag.applyTo(cellEl);
+  const cellEl = gridElement(doc, "td", cellBag, styles);
+  cellEl.className = classOf("cell", options);
+  if (!options[EMBEDDED_GRID]) setDomCellAddress(cellEl, box.ri, box.ci);
+  cellEl.setAttribute("role", comp.table?.role === "header" ? "columnheader" : "cell");
+  if (cell.colSpan) cellEl.colSpan = cell.colSpan;
+  if (cell.rowSpan) cellEl.rowSpan = cell.rowSpan;
 
   const bar = dataBarBox(cell.dataBar, box.widthMm, box.heightMm, paddingMm);
   if (bar) {
@@ -180,16 +221,15 @@ function renderGridCell(
     cellEl.appendChild(element);
   }
   // Content cannot contribute native table min-content sizes and enlarge the planned row.
-  const payload = doc.createElement("div");
-  payload.className = "mr-cell-content";
-  elementStyle("flex").add("position", "absolute")
+  const contentBag = elementStyle("flex").add("position", "absolute")
     .mm("left", paddingMm + (cell.indentMm ?? 0), dpi).mm("right", paddingMm, dpi)
     .mm("top", paddingMm, dpi).mm("bottom", paddingMm, dpi)
     .add("flex-direction", "column")
     .add("justify-content", style.verticalAlign === "top" ? "flex-start" : style.verticalAlign === "bottom" ? "flex-end" : "center")
     .add("overflow-wrap", "anywhere")
-    .add("overflow", "hidden")
-    .applyTo(payload);
+    .add("overflow", "hidden");
+  const payload = gridElement(doc, "div", contentBag, styles);
+  payload.className = "mr-cell-content";
   appendCellContent(payload, cell, comp, dpi, options);
   cellEl.insertBefore(payload, cellEl.firstChild);
   return cellEl;
@@ -214,19 +254,18 @@ function reuseGridCell(cell: HTMLElement, box: GridCellBox, dpi: number): boolea
   payload.textContent = box.cell.text ?? "";
   return true;
 }
-function renderGridStroke(edge: GridStroke, dpi: number, doc: Document): HTMLElement {
+function renderGridStroke(edge: GridStroke, dpi: number, doc: Document, styles?: WindowGridStyles): HTMLElement {
   const border = `${round((edge.widthPt * dpi) / 72, 2)}px solid ${edge.color}`;
-  const line = doc.createElement("div");
-  line.className = "mr-grid-edge";
-  line.setAttribute("aria-hidden", "true");
   const horizontal = edge.kind === "h";
-  elementStyle("block").add("position", "absolute").add("pointer-events", "none")
+  const bag = elementStyle("block").add("position", "absolute").add("pointer-events", "none")
     .mm("left", horizontal ? edge.from : edge.pos, dpi)
     .mm("top", horizontal ? edge.pos : edge.from, dpi)
     .mm("width", horizontal ? edge.to - edge.from : 0, dpi)
     .mm("height", horizontal ? 0 : edge.to - edge.from, dpi)
-    .add(horizontal ? "border-top" : "border-left", border)
-    .applyTo(line);
+    .add(horizontal ? "border-top" : "border-left", border);
+  const line = gridElement(doc, "div", bag, styles);
+  line.className = "mr-grid-edge";
+  line.setAttribute("aria-hidden", "true");
   return line;
 }
 
@@ -252,10 +291,10 @@ function renderGrid(
     elementStyle("block").add("position", "relative").add("width", "100%").add("height", "100%").applyTo(content);
     const edgeHost = doc.createElement("div");
     elementStyle("contents").applyTo(edgeHost); edgeHost.setAttribute("aria-hidden", "true");
-    viewport.mount({ grid, component: comp, table, rowClass: classOf("row", options), body, edgeHost,
-      drawCell: box => renderGridCell(box, comp, grid.paddingMm ?? 0.5, dpi, { ...options }, doc),
+    viewport.context.mount({ grid, component: comp, table, rowClass: classOf("row", options), body, edgeHost,
+      drawCell: box => renderGridCell(box, comp, grid.paddingMm ?? 0.5, dpi, { ...options }, doc, viewport.styles),
       reuseKey: box => gridCellReuseKey(box, comp.style), reuseCell: (cell, box) => reuseGridCell(cell, box, dpi),
-      drawEdge: edge => renderGridStroke(edge, dpi, doc) });
+      drawEdge: edge => renderGridStroke(edge, dpi, doc, viewport.styles) });
     content.append(table, edgeHost);
     return content;
   }
@@ -529,7 +568,7 @@ export function renderPlan(
 /** Owned preview controller; only mounted grids are windowed. Static renderPage and exports stay complete. */
 export function createPageViewportRenderer(page: PlanPage, dpi: number, options: RenderOptions, doc: Document) {
   const settings = { ...options }, context = createDomViewportContext();
-  viewportContexts.set(settings, context);
+  viewportContexts.set(settings, { context, styles: new WindowGridStyles() });
   const element = renderPage(page, dpi, settings, doc);
   bindWindowTextDelta(element, changes => context.patchText(changes, page.components));
   return { element, update(viewport: ReportViewport, retained?: { componentIndex: number; rowIndex: number; columnIndex: number }, frozen?: PreviewFrozenPanes): boolean {
