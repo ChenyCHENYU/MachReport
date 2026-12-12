@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { createAutoReportExporter } from "../worker/auto";
 import { createAutoExporterController } from "../worker/auto-core";
@@ -22,6 +23,16 @@ function fakeWorker(run: (request: ReportWorkerRequest, emit: (value: unknown) =
 }
 
 describe("自动编码执行策略", () => {
+  it("宿主更换信号后，导出结束仍清理原请求的取消监听", async () => {
+    const original = new AbortController();
+    const request = { ...input(), signal: original.signal };
+    const exporter = createAutoReportExporter({ mode: "local" });
+    const pending = exporter.exportPrepared(request, async () => result());
+    request.signal = new AbortController().signal;
+    await pending;
+    expect(getEventListeners(original.signal, "abort")).toHaveLength(0);
+  });
+
   it("真实计划计数而不相信stats，字体仅按长度且有界扫描", () => {
     expect(decideReportExport(input(), {}).reason).toBe("small-task");
     expect(decideReportExport(input(), { thresholds: { cells: 2 } })).toMatchObject({ mode: "worker", reason: "threshold", estimate: { cells: 2 } });

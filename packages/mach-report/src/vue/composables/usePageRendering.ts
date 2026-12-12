@@ -31,7 +31,7 @@ type ViewportRenderer = ReturnType<typeof createPageViewportRenderer>;
 type UpdateParameters = Parameters<ViewportRenderer["update"]>;
 type ViewportUpdate = [view: UpdateParameters[0], retained: UpdateParameters[1], panes: NonNullable<UpdateParameters[2]>];
 interface MountedPage { page: PlanPage; element: HTMLElement; query: string; viewport?: ViewportRenderer; request?: ViewportUpdate; windowed: boolean; semanticGeneration?: number; layouts?: Map<number, { layout: GridLayout; cells: Map<string, GridCellBox> }> }
-interface ViewportMeasurement { bounds: DOMRect; pageBounds: DOMRect; scale: number }
+interface ViewportMeasurement { bounds: DOMRect; pageBounds: DOMRect; scale: number; width: number; height: number }
 const PX_PER_MM = 96 / 25.4;
 
 function exceedsWindowThreshold(page: PlanPage): boolean {
@@ -188,15 +188,18 @@ export function usePageRendering(host: PageRenderingHost) {
   function updateViewport(holder: HTMLElement, state: MountedPage, measurement?: ViewportMeasurement): boolean {
     const viewport = host.viewport?.value;
     if (!viewport || !state.viewport) return false;
-    const { bounds, pageBounds, scale } = measurement ?? { bounds: viewport.getBoundingClientRect(), pageBounds: holder.getBoundingClientRect(), scale: PX_PER_MM * host.zoom() };
+    const { bounds, pageBounds, scale, width, height } = measurement ?? {
+      bounds: viewport.getBoundingClientRect(), pageBounds: holder.getBoundingClientRect(), scale: PX_PER_MM * host.zoom(),
+      width: viewport.clientWidth, height: viewport.clientHeight
+    };
     const focused = holder.querySelector(".mrp-cell-editor-host")?.closest<HTMLElement>("td[data-mr-row-index]") ?? holder.ownerDocument.activeElement?.closest<HTMLElement>("td[data-mr-row-index]");
     const owner = focused?.closest<HTMLElement>("[data-mr-component-index]");
     const retained = focused && owner && holder.contains(focused) ? { componentIndex: Number(owner.dataset.mrComponentIndex), rowIndex: Number(focused.dataset.mrRowIndex), columnIndex: Number(focused.dataset.mrColumnIndex) } : undefined;
-    const frozen = host.frozen?.(), height = viewport.clientHeight;
+    const frozen = host.frozen?.();
     const panes = { frozenColumns: frozen?.frozenColumns, freezeHeaders: frozen?.freezeHeaders,
       maxHeaderHeightMm: frozen?.freezeHeaders ? frozenHeaderBudget(height, scale) : undefined };
     const demand: ViewportUpdate = [{ leftMm: (bounds.left - pageBounds.left) / scale, topMm: (bounds.top - pageBounds.top) / scale,
-      widthMm: viewport.clientWidth / scale, heightMm: height / scale }, retained, panes];
+      widthMm: width / scale, heightMm: height / scale }, retained, panes];
     if (sameViewportUpdate(state.request, demand)) return false;
     const updated = state.viewport.update(...demand);
     state.request = demand;
@@ -215,10 +218,12 @@ export function usePageRendering(host: PageRenderingHost) {
       const viewport = host.viewport?.value;
       if (!viewport) return;
       const bounds = viewport.getBoundingClientRect(), scale = PX_PER_MM * host.zoom();
+      // Reading client dimensions after painting the previous page forces synchronous layout.
+      const width = viewport.clientWidth, height = viewport.clientHeight;
       const entries: Array<{ holder: HTMLElement; state: MountedPage; measurement: ViewportMeasurement }> = [];
       host.root.value?.querySelectorAll<HTMLElement>(".mrp-page-holder").forEach(holder => {
         const state = mounted.get(holder);
-        if (state?.viewport) entries.push({ holder, state, measurement: { bounds, scale, pageBounds: holder.getBoundingClientRect() } });
+        if (state?.viewport) entries.push({ holder, state, measurement: { bounds, scale, width, height, pageBounds: holder.getBoundingClientRect() } });
       });
       for (const entry of entries) updateViewport(entry.holder, entry.state, entry.measurement);
     });

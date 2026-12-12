@@ -35,7 +35,8 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
   };
   const enqueue = <T>(run: (context: ReportTaskContext) => T | Promise<T>, request: { id?: string; signal?: AbortSignal; onEvent?: ReportTaskObserver } = {}): ReportTask<T> => {
     if (closed) throw new ReportRuntimeError("closed", "任务队列已关闭");
-    throwIfAborted(request.signal);
+    const { signal, onEvent: observer } = request;
+    throwIfAborted(signal);
     if (running.size >= concurrency && pending.length >= maxQueued) throw new ReportRuntimeError("queue-full", "报表任务队列已满");
     let id = request.id;
     if (id === undefined) {
@@ -49,7 +50,7 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
     let resolve!: (value: T) => void;
     let reject!: (reason: unknown) => void;
     const result = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-    const clean = () => { request.signal?.removeEventListener("abort", externalAbort); ids.delete(id); };
+    const clean = () => { signal?.removeEventListener("abort", externalAbort); ids.delete(id); };
     const release = () => {
       running.delete(entry);
       clean();
@@ -62,7 +63,7 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
       try { throwIfAborted(controller.signal); } catch (error) { reject(error); }
       if (queued) { const index = pending.indexOf(entry); if (index >= 0) pending.splice(index, 1); clean(); drain(); }
     };
-    const externalAbort = () => cancel(request.signal?.reason);
+    const externalAbort = () => cancel(signal?.reason);
     const reportProgress = (completed: number, total?: number) => {
       if (status !== "running") return;
       if (!Number.isFinite(completed) || completed < 0 || total !== undefined && (!Number.isFinite(total) || total < completed)) return;
@@ -72,7 +73,7 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
       if (status !== "running" || controller.signal.aborted) return;
       latestEvent = { ...event, taskId: id };
       if (event.completed !== undefined) reportProgress(event.completed, event.total);
-      notifyReportTaskEvent(request.onEvent, latestEvent, controller.signal);
+      notifyReportTaskEvent(observer, latestEvent, controller.signal);
     };
     const entry: QueueEntry = {
       cancel,
@@ -95,11 +96,16 @@ export function createReportTaskQueue(options: { concurrency?: number; maxQueued
         );
       }
     };
-    ids.add(id); request.signal?.addEventListener("abort", externalAbort, { once: true });
-    if (request.signal?.aborted) cancel(request.signal.reason);
+    ids.add(id); signal?.addEventListener("abort", externalAbort, { once: true });
+    if (signal?.aborted) cancel(signal.reason);
     else if (running.size < concurrency) entry.start();
     else pending.push(entry);
-    return { id, get status() { return status; }, get progress() { return progress; }, get event() { return latestEvent; }, result, cancel };
+    return {
+      id, result, cancel,
+      get status() { return status; },
+      get progress() { return progress && { ...progress }; },
+      get event() { return latestEvent && { ...latestEvent }; },
+    };
   };
   return {
     get active() { return running.size; }, get pending() { return pending.length; }, enqueue,

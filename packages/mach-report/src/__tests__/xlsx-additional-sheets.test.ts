@@ -48,6 +48,16 @@ describe("Excel 附加工作表单次编码", () => {
     const signal = new AbortController(); signal.abort();
     await expect(renderPlanToXlsx(plan, { additionalSheets, signal: signal.signal })).rejects.toBeDefined();
   });
+  it("回调、名称列表和附表拒绝无法原样回读的显式名称，保留合法名称", async () => {
+    await expect(renderPlanToXlsx(plan, { sheetName: () => "a".repeat(30) + "📊" })).rejects.toThrow("工作表名称");
+    await expect(renderPlanToXlsx(plan, { sheetNames: ["A\u0000B"] })).rejects.toThrow("工作表名称");
+    await expect(renderPlanToXlsx(plan, { additionalSheets: [{ name: "History", rows: [] }] })).rejects.toThrow("工作表名称");
+    const name = "O'Reilly  📊";
+    const result = await renderPlanToXlsx(plan, { sheetName: () => name });
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(result.buffer);
+    expect(workbook.worksheets[0]!.name).toBe(name);
+  });
   it("稀疏行、工作表和列宽不能绕过标量验证", async () => {
     for (const sheets of [Array(1), [{ name: "data", rows: Array(1) }], [{ name: "data", rows: [Array(1)] }], [{ name: "data", rows: [], columnWidths: Array(1) }]]) {
       await expect(renderPlanToXlsx(plan, { additionalSheets: sheets })).rejects.toThrow();

@@ -5,14 +5,37 @@ export interface XlsxAdditionalSheet {
   columnWidths?: readonly number[];
 }
 
-function checkedSheetName(value: unknown): string {
-  if (typeof value !== "string" || !value.trim() || value.length > 31 || /[\\/*?:[\]]/.test(value) || /^'|'$/.test(value)) throw new TypeError("工作表名称无效");
+// ExcelJS drops XML controls or replaces unpaired surrogates when encoding the sheet name.
+const invalidNameCharacters = /[\\/*?:[\]\p{Cc}\p{Cs}\uFFFE\uFFFF]/gu;
+
+export function checkedSheetName(value: unknown, message = "工作表名称无效"): string {
+  if (typeof value !== "string" || !value.trim() || value.length > 31 || value === "History" ||
+    value.search(invalidNameCharacters) !== -1 || /^'|'$/.test(value)) throw new TypeError(message);
   return value;
 }
+
+function sheetPrefix(title: string, length: number): string {
+  // The writer's limit is in UTF-16 units. Drop a split surrogate at either truncation boundary.
+  return title.slice(0, length).replace(/\p{Cs}$/u, "");
+}
+
+export function generatedSheetName(title: string | undefined, index: number, used: ReadonlySet<string>): string {
+  const clean = title?.replace(invalidNameCharacters, " ").replace(/\s+/g, " ").trim() ?? "";
+  let base = sheetPrefix(clean, 31).replace(/^['\s]+|['\s]+$/g, "") || `Sheet${index + 1}`;
+  if (base.toLowerCase() === "history") base += " 报表";
+  let name = base;
+  let suffix = 1;
+  while (used.has(name.toLowerCase())) {
+    const tail = ` (${++suffix})`;
+    name = sheetPrefix(base, 31 - tail.length) + tail;
+  }
+  return name;
+}
+
 export function snapshotSheetNames(input?: readonly string[]): string[] | undefined {
   if (input === undefined) return;
   if (!Array.isArray(input) || input.length > 10_000) throw new RangeError("工作表名称列表最多 10000 项");
-  return Array.from(input, checkedSheetName);
+  return Array.from(input, name => checkedSheetName(name));
 }
 
 function snapshotRow(row: XlsxAdditionalSheet["rows"][number]): (string | number | boolean | null)[] {
@@ -35,7 +58,7 @@ export function snapshotAdditionalSheets(input?: readonly XlsxAdditionalSheet[])
     if (!sheet) throw new TypeError("附加工作表声明无效");
     const name = checkedSheetName(sheet.name);
     const key = name.toLowerCase();
-    if (names.has(key)) throw new TypeError(`附加工作表名称重复 ${sheet.name}`);
+    if (names.has(key)) throw new TypeError(`附加工作表名称重复 ${name}`);
     names.add(key);
     if (!Array.isArray(sheet.rows) || sheet.rows.length > 100_000) throw new RangeError("附加工作表最多 100000 行");
     rowCount += sheet.rows.length;
@@ -50,6 +73,6 @@ export function snapshotAdditionalSheets(input?: readonly XlsxAdditionalSheet[])
     });
     const widths = sheet.columnWidths;
     if (widths && (!Array.isArray(widths) || widths.length > 16_384 || Array.from(widths).some(width => !Number.isFinite(width) || width <= 0 || width > 255))) throw new RangeError("附加工作表列宽应在 0 到 255 之间");
-    return { name: sheet.name, rows, ...(widths ? { columnWidths: [...widths] } : {}) };
+    return { name, rows, ...(widths ? { columnWidths: [...widths] } : {}) };
   });
 }

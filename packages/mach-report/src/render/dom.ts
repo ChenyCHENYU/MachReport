@@ -131,18 +131,33 @@ function applyComponentStyle(bag: StyleBag, comp: PlanComponent, dpi: number): v
     .add("transform", s.rotateDeg ? `rotate(${s.rotateDeg}deg)` : undefined);
 }
 
+// Nested grids share their containing cell's report address. Their local coordinates
+// must not shadow real edit, search or freeze targets in the page component.
+const EMBEDDED_GRID = Symbol("embedded-grid");
+function appendCellContent(payload: HTMLElement, cell: GridCellBox["cell"], comp: PlanComponent, dpi: number, options: RenderOptions): void {
+  const doc = payload.ownerDocument;
+  if (cell.richParagraphs?.length) {
+    const text = { ...comp, kind: "text" as const, grid: undefined, richParagraphs: cell.richParagraphs };
+    payload.append(renderTextContent(text, dpi, options, doc));
+  } else if (cell.text != null) payload.append(cell.text);
+  if (cell.children?.length) {
+    const nested = { ...options, [EMBEDDED_GRID]: true };
+    for (const child of cell.children) payload.appendChild(renderComponent(child, dpi, nested, doc));
+  }
+}
+
 function renderGridCell(
   box: GridCellBox,
   comp: PlanComponent,
   paddingMm: number,
   dpi: number,
-  options: RenderOptions,
+  options: RenderOptions & { [EMBEDDED_GRID]?: boolean },
   doc: Document
 ): HTMLElement {
   const cell = box.cell;
   const cellEl = doc.createElement("td");
   cellEl.className = classOf("cell", options);
-  setDomCellAddress(cellEl, box.ri, box.ci);
+  if (!options[EMBEDDED_GRID]) setDomCellAddress(cellEl, box.ri, box.ci);
   cellEl.setAttribute("role", comp.table?.role === "header" ? "columnheader" : "cell");
   if (cell.colSpan) cellEl.colSpan = cell.colSpan;
   if (cell.rowSpan) cellEl.rowSpan = cell.rowSpan;
@@ -175,15 +190,13 @@ function renderGridCell(
     .add("overflow-wrap", "anywhere")
     .add("overflow", "hidden")
     .applyTo(payload);
-  if (cell.richParagraphs?.length) payload.appendChild(renderTextContent({ ...comp, kind: "text", grid: undefined, richParagraphs: cell.richParagraphs }, dpi, options, doc) as HTMLElement);
-  else if (cell.text != null) payload.append(cell.text);
-  for (const child of cell.children ?? []) payload.appendChild(renderComponent(child, dpi, options, doc));
+  appendCellContent(payload, cell, comp, dpi, options);
   cellEl.insertBefore(payload, cellEl.firstChild);
   return cellEl;
 }
 
 function renderGridEdges(layout: GridLayout, comp: PlanComponent, dpi: number, doc: Document): HTMLElement[] {
-  return renderGridStrokeElements(resolveGridStrokes(layout, comp), dpi, doc);
+  return resolveGridStrokes(layout, comp).map(edge => renderGridStroke(edge, dpi, doc));
 }
 function gridCellReuseKey(box: GridCellBox, base: ComponentStyle | undefined): string | undefined {
   const cell = box.cell;
@@ -201,22 +214,20 @@ function reuseGridCell(cell: HTMLElement, box: GridCellBox, dpi: number): boolea
   payload.textContent = box.cell.text ?? "";
   return true;
 }
-function renderGridStrokeElements(strokes: GridStroke[], dpi: number, doc: Document): HTMLElement[] {
-  return strokes.map((edge) => {
-    const border = `${round((edge.widthPt * dpi) / 72, 2)}px solid ${edge.color}`;
-    const line = doc.createElement("div");
-    line.className = "mr-grid-edge";
-    line.setAttribute("aria-hidden", "true");
-    const horizontal = edge.kind === "h";
-    elementStyle("block").add("position", "absolute").add("pointer-events", "none")
-      .mm("left", horizontal ? edge.from : edge.pos, dpi)
-      .mm("top", horizontal ? edge.pos : edge.from, dpi)
-      .mm("width", horizontal ? edge.to - edge.from : 0, dpi)
-      .mm("height", horizontal ? 0 : edge.to - edge.from, dpi)
-      .add(horizontal ? "border-top" : "border-left", border)
-      .applyTo(line);
-    return line;
-  });
+function renderGridStroke(edge: GridStroke, dpi: number, doc: Document): HTMLElement {
+  const border = `${round((edge.widthPt * dpi) / 72, 2)}px solid ${edge.color}`;
+  const line = doc.createElement("div");
+  line.className = "mr-grid-edge";
+  line.setAttribute("aria-hidden", "true");
+  const horizontal = edge.kind === "h";
+  elementStyle("block").add("position", "absolute").add("pointer-events", "none")
+    .mm("left", horizontal ? edge.from : edge.pos, dpi)
+    .mm("top", horizontal ? edge.pos : edge.from, dpi)
+    .mm("width", horizontal ? edge.to - edge.from : 0, dpi)
+    .mm("height", horizontal ? 0 : edge.to - edge.from, dpi)
+    .add(horizontal ? "border-top" : "border-left", border)
+    .applyTo(line);
+  return line;
 }
 
 function renderGrid(
@@ -244,7 +255,7 @@ function renderGrid(
     viewport.mount({ grid, component: comp, table, rowClass: classOf("row", options), body, edgeHost,
       drawCell: box => renderGridCell(box, comp, grid.paddingMm ?? 0.5, dpi, { ...options }, doc),
       reuseKey: box => gridCellReuseKey(box, comp.style), reuseCell: (cell, box) => reuseGridCell(cell, box, dpi),
-      drawEdges: strokes => renderGridStrokeElements(strokes, dpi, doc) });
+      drawEdge: edge => renderGridStroke(edge, dpi, doc) });
     content.append(table, edgeHost);
     return content;
   }

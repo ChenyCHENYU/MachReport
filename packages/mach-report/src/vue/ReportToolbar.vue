@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** Presentation controls stay thin: search, layout and output work remain in the preview composables. */
-import { onBeforeUnmount, onMounted, ref, type ComponentPublicInstance } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, type ComponentPublicInstance } from "vue";
 import type { MachReportMessages } from "./config";
 import type { ReportExportFormat } from "./tools";
 import { useSearchInput } from "./composables/useSearchInput";
@@ -70,6 +70,10 @@ const searchControls = useSearchInput({
   close: () => { if (props.search.visible) emit("search-toggle"); }
 });
 const { input: searchInputRef, toggle: searchToggleRef } = searchControls;
+const searchQuery = computed({
+  get: () => props.search.query,
+  set: (query: string) => emit("search-input", query)
+});
 defineExpose({ focusSearch: searchControls.focus });
 function matchInfo(): string {
   const current = props.search.matchCount > 0 ? props.search.matchIndex + 1 : 0;
@@ -105,7 +109,10 @@ function clearSearch(): void { emit("search-input", ""); searchControls.focus();
     <div v-if="showSearch !== false && search.visible" class="mrp-search-panel" role="search" :aria-label="messages.search ?? '内容搜索'">
       <div class="mrp-search" :class="{ 'mrp-search-no-results': search.query && !search.searching && !search.matchCount }">
         <ReportIcon name="search" />
-        <input ref="searchInputRef" class="mrp-search-input" type="text" autocomplete="off" spellcheck="false" :placeholder="messages.searchPlaceholder" :aria-label="messages.search ?? messages.searchPlaceholder" :value="search.query" @input="emit('search-input', ($event.target as HTMLInputElement).value)" @keydown="searchControls.onKeydown" />
+        <input
+          ref="searchInputRef" v-model="searchQuery" class="mrp-search-input" type="text" autocomplete="off" spellcheck="false"
+          :placeholder="messages.searchPlaceholder" :aria-label="messages.search ?? messages.searchPlaceholder" @keydown="searchControls.onKeydown"
+        />
         <button v-if="search.query" class="mrp-nav mrp-search-clear mrp-icon-button" type="button" :aria-label="messages.clearSearch ?? '清除搜索'" @click="clearSearch"><ReportIcon name="close" :size="13" /></button>
         <span v-if="search.query" class="mrp-search-count" role="status" aria-live="polite">{{ search.searching ? messages.searching ?? '搜索中…' : matchInfo() }}</span>
         <button class="mrp-nav mrp-icon-button" type="button" :disabled="search.matchCount === 0 || search.searching" :aria-label="messages.prevSearchMatch ?? '上一个匹配'" @click="emit('search-nav', -1)"><ReportIcon name="chevron-up" :size="14" /></button>

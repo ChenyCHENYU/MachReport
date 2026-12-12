@@ -64,6 +64,32 @@ function stubCanvas() {
 }
 
 describe("selected Canvas pages", () => {
+  it("preflights strict pager assets without rejecting a configured renderer or generating offscreen pages", () => {
+    const host = document.createElement("div");
+    const page = { pageWidthMm: 50, pageHeightMm: 30, components: [{ kind: "qrcode" as const, leftMm: 0, topMm: 0, widthMm: 20, heightMm: 20 }] };
+    const input = { schemaVersion: "test", pages: [page, page] };
+    const qrcode = vi.fn(() => "data:image/svg+xml,%3Csvg%2F%3E");
+    const pager = createCanvasPager(input, { fidelity: "strict", assetRenderers: { qrcode } });
+    try {
+      pager.attach(host);
+      expect(qrcode).not.toHaveBeenCalled();
+      expect(() => createCanvasPager(input, { fidelity: "strict" }).attach(host)).toThrow(/missing-image/);
+    } finally { pager.destroy(); }
+  });
+
+  it("rejects unsafe bitmaps before replacing the pager host, checking only selected pages", () => {
+    const host = document.createElement("div");
+    host.textContent = "current preview";
+    const input = { schemaVersion: "test", pages: [{ pageWidthMm: 10, pageHeightMm: 10, components: [] }, ...plan.pages] };
+    const pager = createCanvasPager(input, { dpr: 1, maxCanvasPixels: 2000 });
+    try {
+      expect(() => pager.attach(host)).toThrow(/maxCanvasPixels/);
+      expect(host.textContent).toBe("current preview");
+    } finally { pager.destroy(); }
+    const selected = createCanvasPager(input, { end: 0, dpr: 1, maxCanvasPixels: 2000 });
+    try { selected.attach(host); } finally { selected.destroy(); }
+  });
+
   it("preflights only the requested range and reports original plan indexes in every Canvas output", async () => {
     const restore = stubCanvas();
     const page = { pageWidthMm: 80, pageHeightMm: 55, components: [] };
@@ -126,6 +152,19 @@ describe("selected Canvas pages", () => {
 });
 
 describe("cooperative asynchronous Canvas paint", () => {
+  it.each(["png", "canvas"] as const)("keeps the original %s request when the host reuses options for a cancelled export", async format => {
+    const restore = stubCanvas();
+    const options = { signal: new AbortController().signal };
+    const cancelled = new AbortController();
+    cancelled.abort();
+    try {
+      const render = format === "png" ? renderPlanToImages : renderPlanToCanvasAsync;
+      const pending = render({ schemaVersion: "test", pages: [{ pageWidthMm: 40, pageHeightMm: 40, components: [] }] }, options);
+      options.signal = cancelled.signal;
+      await expect(pending).resolves.toMatchObject({ diagnostics: [] });
+    } finally { restore(); }
+  });
+
   it.each(["png", "canvas"] as const)("cancels %s inside a dense nested grid and releases allocated bitmaps", async (format) => {
     const rows = 120, columns = 60;
     const controller = new AbortController(), allocated = new Set<HTMLCanvasElement>();

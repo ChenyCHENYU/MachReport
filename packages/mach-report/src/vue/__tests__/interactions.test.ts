@@ -106,6 +106,25 @@ describe("交互：键盘翻页与缩放", () => {
 });
 
 describe("交互：搜索", () => {
+  it("中文输入法确认候选词后才跳页并高亮", async () => {
+    const wrapper = await mounted();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await wrapper.get(".mrp-search-toggle").trigger("click");
+      const input = wrapper.get<HTMLInputElement>(".mrp-search-input");
+      await input.trigger("compositionstart");
+      input.element.value = "冷轧";
+      await input.trigger("input", { isComposing: true });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(wrapper.text()).toContain("1 / 2");
+      expect(wrapper.find("mark.mrp-hit").exists()).toBe(false);
+      input.element.value = "冷轧薄板";
+      await input.trigger("compositionend");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(wrapper.text()).toContain("2 / 2");
+      expect(wrapper.get("mark.mrp-hit").text()).toBe("冷轧薄板");
+    } finally { wrapper.unmount(); vi.useRealTimers(); }
+  });
   it("Esc cancels a pending jump and restores focus until the user reopens search", async () => {
     const wrapper = await mounted();
     const toggle = wrapper.get('button[aria-label="内容搜索"]');

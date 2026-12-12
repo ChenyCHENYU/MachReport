@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-2.30.2-2563eb" alt="Source version 2.30.2" />
+  <img src="https://img.shields.io/badge/source-2.30.3-2563eb" alt="Source version 2.30.3" />
   <a href="https://www.npmjs.com/package/@agile-team/mach-report"><img src="https://img.shields.io/npm/v/@agile-team/mach-report?label=npm&color=3178c6" alt="npm version" /></a>
   <a href="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml"><img src="https://github.com/ChenyCHENYU/MachReport/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-authorization%20required-dc2626" alt="Authorization required" /></a>
@@ -488,7 +488,11 @@ const { bytes, contentType, diagnostics, stats } = await runtime.export({
 
 ## 大报表预览与性能
 
-正文和缩略图均按可见窗口渲染，离屏画布及时释放；页尺寸索引按计划建立一次，滚动和跳页通过二分定位。宽表窗口同时保留冻结区和正在编辑的真实单元格。 列表表头原生冻结，按需通过 [`freezeHeaderContext`](./docs/INTERACTION.md#完整宽表与冻结窗格) 固定紧凑的标题和查询说明。搜索按文本块分片，通过逻辑地址定位当前命中，仅高亮挂载内容；输入新查询、换单据或卸载会取消旧任务，命中计数按页保存，避免为每次重复文字创建一个记录。
+正文和缩略图按可见窗口渲染。页尺寸索引按计划建立一次，滚动和跳页通过二分定位。使用 `createCanvasPager` 时，窗口内的页面继续加载图片，移出窗口的页面取消绘制。密集网格分段绘制，整页准备好后再显示。
+
+宽表滚动时保留仍在窗口内的单元格和边框，冻结列和编辑器保持挂载。列表表头原生冻结，按需通过 [`freezeHeaderContext`](./docs/INTERACTION.md#完整宽表与冻结窗格) 固定紧凑的标题和查询说明。嵌套表格的内容可搜索，按所属外层单元格只读展示，不单独参与冻结或编辑。
+
+中文输入法确认选词后开始搜索。搜索按文本块分片，通过逻辑地址定位当前命中。输入新查询、换单据或卸载会取消旧任务，命中计数按页保存。
 
 `createReportSource()` 首次排版与编辑重排共用异步分页，在页面之间按时间或页数让出执行，取消和后续查询可以及时生效。设计器共享每次有效修改的校验与序列化快照，静态网格缓存毫米几何，选择和缩放复用已计算结果。标签编码器在首次实际编码时加载，编辑器在首次进入设计时加载并保留撤销历史。
 
@@ -749,7 +753,7 @@ CI 在隔离消费测试中生成带提交 SHA 和摘要的 npm 归档，兼容�
 
 ## 版本与授权
 
-当前源码版本为 `2.30.2`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
+当前源码版本为 `2.30.3`，以 [`packages/mach-report/package.json`](./packages/mach-report/package.json) 为准，npm 已发布版本由顶部 npm 标识展示。
 
 Copyright © 2026 ChenyCHENYU (Agile Team). All rights reserved.
 

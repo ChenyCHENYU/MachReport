@@ -4,6 +4,50 @@ import type { MachReportHandle } from "../packages/mach-report/src/vue/controlle
 
 type FixtureWindow = Window & { __frozenWindow?: { report: MachReportHandle; original: string; retained?: Element[] } };
 
+// Sample settled windows separately so DOM reads and observers do not affect the 24-frame benchmark.
+async function sampleHorizontalWindows(anchor: Element) {
+  const viewport = anchor.closest<HTMLElement>(".mrp-body")!;
+  const row = anchor.closest("tr")!, component = row.closest("[data-mr-component-index]")!;
+  const frozen = [anchor, row.cells[1]!];
+  const samples = [];
+  let previous = new Map<number, HTMLTableCellElement>(), previousEdges = new Set<Element>();
+  const removed = new Set<Node>();
+  const observer = new MutationObserver(records => {
+    for (const record of records) record.removedNodes.forEach(node => removed.add(node));
+  });
+  observer.observe(row, { childList: true });
+  try {
+    for (const left of [7000, 6400, 5800, 5200, 5800, 6400, 7000]) {
+      viewport.scrollLeft = left;
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      const cells = Array.from(row.cells);
+      const columns = cells.map(cell => Number(cell.dataset.mrColumnIndex));
+      const current = new Map(cells.map((cell, i) => [columns[i]!, cell] as const));
+      const overlap = columns.filter(column => column >= 2 && previous.has(column));
+      const edges = Array.from(component.querySelectorAll(".mr-grid-edge"));
+      const start = viewport.getBoundingClientRect().left + viewport.clientLeft;
+      const first = frozen[0]!.getBoundingClientRect(), second = frozen[1]!.getBoundingClientRect();
+      samples.push({
+        left, columns, overlap: overlap.length,
+        reused: overlap.filter(column => current.get(column) === previous.get(column) && !removed.has(previous.get(column)!)).length,
+        frozen: frozen.every((node, i) => node.isConnected && node === cells[i] && !removed.has(node) && getComputedStyle(node).position === "sticky"),
+        aligned: Math.abs(first.left - start) < 2 && Math.abs(first.right - second.left) < 2,
+        correct: cells.every((cell, i) => cell.textContent === (i === 0 ? "ROW-10" : `9:${columns[i]}`)
+          && cell.getAttribute("aria-colindex") === String(columns[i]! + 1)),
+        continuous: columns[0] === 0 && columns[1] === 1 && columns[2]! >= 2
+          && columns.slice(3).every((column, i) => column === columns[i + 2]! + 1)
+          && cells[2]!.getBoundingClientRect().left <= second.right + 1
+          && cells[cells.length - 1]!.getBoundingClientRect().right >= start + viewport.clientWidth - 1,
+        edgeNodes: edges.length, retainedEdges: edges.filter(edge => previousEdges.has(edge)).length
+      });
+      previous = current;
+      previousEdges = new Set(edges);
+      removed.clear();
+    }
+  } finally { observer.disconnect(); }
+  return samples;
+}
+
 test("82列×2000行推荐数据源在4倍CPU下冻结、搜索、编辑保持真实单元格与有界挂载", async ({ page, browserName }, testInfo) => {
   test.skip(browserName !== "chromium", "CPU throttling and long-task metrics require Chromium CDP");
   test.setTimeout(90000);
@@ -56,12 +100,24 @@ test("82列×2000行推荐数据源在4倍CPU下冻结、搜索、编辑保持�
       await new Promise<void>(resolve => requestAnimationFrame(() => { const now = performance.now(); frames.push(now - previous); previous = now; resolve(); }));
     }
     longTasks.push(...observer.takeRecords().map(entry => entry.duration)); observer.disconnect();
-    const sorted = [...frames].sort((a, b) => a - b);
-    return { frameIntervalsMs: frames, frameP95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1]!, longTasksMs: longTasks };
+    const sorted = [...frames].sort((a, b) => a - b), middle = Math.floor(sorted.length / 2);
+    const frameP50Ms = sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+    return { frameIntervalsMs: frames, frameP50Ms, frameP95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1]!, longTasksMs: longTasks };
   });
   console.log(`[perf] frozen-scroll ${JSON.stringify(scrollMetrics)}`);
   await testInfo.attach("frozen-scroll.json", { body: JSON.stringify(scrollMetrics, null, 2), contentType: "application/json" });
   expect(scrollMetrics.frameP95Ms).toBeLessThan(100);
+  const windows = await pinned.evaluate(sampleHorizontalWindows);
+  await testInfo.attach("frozen-window-reuse.json", { body: JSON.stringify(windows, null, 2), contentType: "application/json" });
+  for (const [index, sample] of windows.entries()) {
+    expect(sample).toMatchObject({ frozen: true, aligned: true, correct: true, continuous: true });
+    if (index > 0) {
+      expect(sample.overlap).toBeGreaterThan(0);
+      expect(sample.retainedEdges).toBeGreaterThan(0);
+    }
+    expect(sample.reused, `scrollLeft=${sample.left}`).toBe(sample.overlap);
+  }
+  expect(new Set(windows.map(sample => sample.columns[2])).size).toBeGreaterThan(1);
   await root.getByRole("button", { name: "内容搜索", exact: true }).click();
   const search = root.getByRole("textbox", { name: "内容搜索", exact: true });
   await search.fill("共同目标"); await expect(root.locator(".mrp-search-count")).toHaveText("1/2");

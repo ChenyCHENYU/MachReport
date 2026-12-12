@@ -1,5 +1,6 @@
 import type { GridCell, PlanComponent, RenderPlan } from "./schema/render-plan";
 import type { ReportCellAddress } from "./editing/context";
+import { sumNumbers } from "./processing/compensated-sum";
 
 export type ReportCalculationOperation = "sum" | "average" | "min" | "max" | "count" | "median" | "expression";
 export interface ReportCalculationSelection { anchor: ReportCellAddress; focus: ReportCellAddress }
@@ -158,14 +159,6 @@ function finite(value: number): number {
   if (!Number.isFinite(value)) throw new ReportCalculationError("overflow");
   return value;
 }
-function sum(values: readonly number[]): number {
-  let total = 0, compensation = 0;
-  for (const value of values) {
-    const corrected = value - compensation, next = finite(total + corrected);
-    compensation = (next - total) - corrected; total = next;
-  }
-  return total;
-}
 async function median(values: readonly number[], work: Work): Promise<number> {
   let current = [...values], target = new Array<number>(values.length);
   // Cooperative merge sort avoids an uninterruptible native sort for a large selection.
@@ -186,7 +179,7 @@ async function median(values: readonly number[], work: Work): Promise<number> {
 }
 interface Aggregates { SUM: number; AVERAGE: number; AVG: number; MIN: number; MAX: number; COUNT: number; MEDIAN?: number }
 function aggregates(values: readonly number[]): Aggregates {
-  const total = sum(values);
+  const total = finite(sumNumbers(values));
   let min = Infinity, max = -Infinity;
   for (const value of values) { min = Math.min(min, value); max = Math.max(max, value); }
   return { SUM: total, AVERAGE: total / values.length, AVG: total / values.length, MIN: min, MAX: max, COUNT: values.length };

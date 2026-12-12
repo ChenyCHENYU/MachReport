@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { OutputAssetError, resolvePlanAssets, type ComponentImageContext } from "../output/assets";
+import { resolvePageAssets } from "../output/asset-resolution";
 import { renderPlanToPdf } from "../pdf/render-pdf";
 import type { GridCell, PlanComponent, RenderPlan } from "../schema/render-plan";
 import { componentTreeIssue } from "../schema/component-tree";
@@ -10,6 +11,20 @@ const qr = (): PlanComponent => ({ kind: "qrcode", leftMm: 1, topMm: 1, widthMm:
 const makePlan = (...components: PlanComponent[]): RenderPlan => ({ schemaVersion: "assets", pages: [{ pageWidthMm: 50, pageHeightMm: 50, components }] });
 
 describe("optional image renderer adapters", () => {
+  it("resolves a single virtualized page without copying its siblings and keeps the original index", async () => {
+    const plan = makePlan(qr());
+    const source = plan.pages[0]!;
+    const other = vi.fn(() => source);
+    Object.defineProperty(plan.pages, 0, { get: other });
+    plan.pages[999] = source;
+    const renderer = vi.fn((_context: ComponentImageContext) => PNG);
+    const page = await resolvePageAssets(plan, 999, { assetRenderers: { qrcode: renderer } });
+    expect(other).not.toHaveBeenCalled();
+    expect(renderer.mock.calls[0]![0].pageIndex).toBe(999);
+    expect(page.components[0]!.imageData).toBe(PNG);
+    expect(source.components[0]!.imageData).toBeUndefined();
+  });
+
   it("checks scalar grid children once while validating bounds and inspecting existing media", async () => {
     let reads = 0;
     const cells: GridCell[][] = Array.from({ length: 200 }, () => Array.from({ length: 40 }, () => ({
@@ -117,6 +132,30 @@ describe("optional image renderer adapters", () => {
   it("limits asset count and payload bytes without silently truncating output", async () => {
     await expect(resolvePlanAssets(makePlan(qr(), qr()), { assetRenderers: { qrcode: () => PNG }, assetBudget: { maxAssets: 1 } })).rejects.toMatchObject({ diagnostic: { code: "asset-budget-exceeded" } });
     await expect(resolvePlanAssets(makePlan(qr()), { assetRenderers: { qrcode: () => PNG }, assetBudget: { maxImageBytes: 1 } })).rejects.toMatchObject({ diagnostic: { code: "asset-budget-exceeded" } });
+  });
+
+  it("counts the actual bytes of padded base64 at both image and aggregate limits", async () => {
+    const bytes = Buffer.from(PNG.split(",")[1]!, "base64").byteLength;
+    const input = makePlan(qr(), qr());
+    const options = { assetRenderers: { qrcode: () => PNG }, assetBudget: { maxImageBytes: bytes, maxTotalImageBytes: bytes * 2 } };
+    const result = await resolvePlanAssets(input, options);
+    expect(result.plan.pages[0]!.components.map(component => component.imageData)).toEqual([PNG, PNG]);
+    options.assetBudget.maxTotalImageBytes--;
+    await expect(resolvePlanAssets(input, options)).rejects.toMatchObject({ diagnostic: { code: "asset-budget-exceeded", componentIndex: 1 } });
+  });
+
+  it("rejects a synchronous renderer that finishes past the deadline before timers can fire", async () => {
+    let now = 100;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const onDiagnostic = vi.fn();
+    const renderer = vi.fn(() => { now += 51; return PNG; });
+    try {
+      await expect(resolvePlanAssets(makePlan(qr(), qr()), {
+        assetRenderers: { qrcode: renderer }, assetBudget: { maxDurationMs: 50 }, onDiagnostic, assetFailure: "placeholder",
+      })).rejects.toMatchObject({ diagnostic: { code: "asset-budget-exceeded", componentIndex: 0 } });
+      expect(renderer).toHaveBeenCalledOnce();
+      expect(onDiagnostic).toHaveBeenCalledOnce();
+    } finally { clock.mockRestore(); }
   });
 
   it("rejects remote URL output from an adapter; image assets must be self-contained", async () => {

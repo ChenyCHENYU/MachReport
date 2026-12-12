@@ -134,6 +134,7 @@ export function useCellSelection(host: SelectionHost) {
   function tableAddress(table: HTMLTableElement): TableAddress | null {
     const existing = tableAddresses.get(table);
     if (existing) return existing;
+    if (table.closest("td[data-mr-row-index]")) return null;
     const component = table.closest<HTMLElement>("[data-mr-component-index]");
     const holder = component?.closest<HTMLElement>(".mrp-page-holder");
     const address = { pageIndex: Number(holder?.dataset.page) - 1, componentIndex: Number(component?.dataset.mrComponentIndex) };

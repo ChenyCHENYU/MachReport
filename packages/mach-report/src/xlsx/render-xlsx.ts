@@ -16,7 +16,7 @@ import { createDiagnosticMessages, type DiagnosticSummary } from "../output/diag
 import { resolvePlanAssets, type AssetRenderOptions } from "../output/assets";
 import { importedImageOverlay } from "./import-images";
 import { composeExcelFlowPages, excelFlowPageInfo } from "./region-output";
-import { snapshotAdditionalSheets, snapshotSheetNames, type XlsxAdditionalSheet } from "../output/workbook-sheets";
+import { checkedSheetName, generatedSheetName, snapshotAdditionalSheets, snapshotSheetNames, type XlsxAdditionalSheet } from "../output/workbook-sheets";
 export type { XlsxAdditionalSheet } from "../output/workbook-sheets";
 
 /**
@@ -245,20 +245,6 @@ function validateContinuousTable(unit: SheetUnit, grids: Map<PlanComponent, Grid
     }
   }
   if (!state.headerSeen) throw new Error("连续 Excel 逻辑表缺少明确表头来源");
-}
-
-function generatedSheetName(title: string | undefined, index: number, used: Set<string>): string {
-  let base = (title?.replace(/[\\/*?:[\]]/g, " ").replace(/\s+/g, " ").trim() || `Sheet${index + 1}`)
-    .slice(0, 31).replace(/^'+|'+$/g, "").trim() || `Sheet${index + 1}`;
-  if (base.toLowerCase() === "history") base += " 报表";
-  let name = base;
-  let suffix = 1;
-  while (used.has(name.toLowerCase())) {
-    const tail = ` (${++suffix})`;
-    name = base.slice(0, 31 - tail.length) + tail;
-  }
-  used.add(name.toLowerCase());
-  return name;
 }
 
 interface DimensionLimits {
@@ -501,7 +487,8 @@ export async function renderPlanToWorkbook(plan: RenderPlan, options: XlsxRender
     const contents = await sheetContents(unit, schedule);
     if (unit.continuous && !unit.flow) validateContinuousTable(unit, contents.grids);
     const page = unit.pages[0]!.page;
-    const name = sheetNames?.[sheetIndex] ?? options.sheetName?.(sheetIndex) ?? generatedSheetName(unit.title, sheetIndex, usedNames);
+    const requested = sheetNames?.[sheetIndex] ?? options.sheetName?.(sheetIndex);
+    const name = requested == null ? generatedSheetName(unit.title, sheetIndex, usedNames) : checkedSheetName(requested);
     usedNames.add(name.toLowerCase());
     const sheet = workbook.addWorksheet(name, worksheetOptions(unit, options.paperSize, warnings));
     const valueMode = options.valueMode ?? (isWidePage(page) || unit.continuous || unit.flow ? "raw" : "text");

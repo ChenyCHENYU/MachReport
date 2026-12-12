@@ -2,14 +2,15 @@ import { resolveGridCellStyle } from "./cell-style";
 import { dataBarBox } from "./data-bar";
 import { drawTextBlock } from "./canvas-text";
 import { drawCanvasRichText } from "./canvas-rich-text";
-import { createOutputScheduler, outputCheckpoint } from "../output/progress";
+import { assertOutputActive, createOutputScheduler, outputCheckpoint } from "../output/progress";
 import type { PlanComponent, PlanPage, PlanGrid, RenderPlan } from "../schema/render-plan";
 import { isImageBackedComponent, isRichText } from "../schema/render-plan";
 import { OutputFidelityError, collectOutputDiagnostics, type OutputDiagnostic, type OutputDiagnosticOptions } from "../output/capabilities";
 import { notifyOutputDiagnostic } from "../output/diagnostic-notification";
-import { resolvePlanAssets, type AssetRenderOptions } from "../output/assets";
+import { OutputAssetError, resolvePlanAssets, type AssetRenderOptions } from "../output/assets";
+import { assetRendererFor, resolvePageAssets } from "../output/asset-resolution";
 import { outputPageRange } from "../output/page-range";
-import { drawCanvasImage, loadCanvasImage, loadPageImages, pageImageComponents, throwIfAborted, type CanvasImageLoader } from "./canvas-images";
+import { drawCanvasImage, imagesForOutput, pageImageComponents, type CanvasImageLoader } from "./canvas-images";
 import { resolveGridLayout, type GridLayout } from "./grid-geometry";
 import { resolveGridStrokes, type GridStroke } from "./grid-strokes";
 import { wrapText, type TextMeasurer } from "../layout/textwrap";
@@ -72,8 +73,7 @@ function canvasPixelSize(page: PlanPage, dpr: number, dpi: number, maximum = 64_
   return { width, height };
 }
 
-function createPageCanvas(page: PlanPage, dpr: number, dpi: number, maximum?: number, owner: Document = document): Ctx2D {
-  const canvas = owner.createElement("canvas");
+function createPageCanvas(page: PlanPage, dpr: number, dpi: number, maximum?: number, canvas = document.createElement("canvas")): Ctx2D {
   const { widthPx: w, heightPx: h } = measurePageSizePx(page, dpi);
   const pixels = canvasPixelSize(page, dpr, dpi, maximum);
   canvas.width = pixels.width;
@@ -407,7 +407,7 @@ function drawThumbnailGrid(ctx: CanvasRenderingContext2D, comp: PlanComponent, d
 /** Sidebar-only raster. Subpixel grids show the sheet structure and visible color bands. */
 export function renderPageThumbnail(page: PlanPage, owner: Document): HTMLCanvasElement {
   const dpr = Math.min(0.2, 116 / Math.max(1, page.pageWidthMm * PX_PER_MM_BASE));
-  const { canvas, ctx } = createPageCanvas(page, dpr, 96, undefined, owner);
+  const { canvas, ctx } = createPageCanvas(page, dpr, 96, undefined, owner.createElement("canvas"));
   for (const component of page.components) {
     if (subpixelGrid(component, dpr * PX_PER_MM_BASE)) drawThumbnailGrid(ctx, component, dpr);
     else drawComponent(ctx, component, PX_PER_MM_BASE, 96, DEFAULT_FONT_FAMILY, heuristicMeasurer);
@@ -452,26 +452,26 @@ export async function renderPlanToImages(
   const { format = "png", quality = 0.92, ...canvasOptions } = options;
   if (format !== "png" && format !== "jpeg") throw new TypeError("Image format must be png or jpeg.");
   if (!Number.isFinite(quality) || quality < 0 || quality > 1) throw new RangeError("Image quality must be between 0 and 1.");
-  throwIfAborted(options.signal);
-  const range = outputPageRange(plan.pages.length, options);
-  const prepared = await resolvePlanAssets(plan, { ...options, format: "canvas" });
+  assertOutputActive(canvasOptions.signal);
+  const range = outputPageRange(plan.pages.length, canvasOptions);
+  const prepared = await resolvePlanAssets(plan, { ...canvasOptions, format: "canvas" });
   plan = prepared.plan;
-  const diagnostics = collectOutputDiagnostics(plan, "canvas", options, prepared, range).entries;
+  const diagnostics = collectOutputDiagnostics(plan, "canvas", canvasOptions, prepared, range).entries;
   const mime = format === "jpeg" ? "image/jpeg" : "image/png";
   const blobs: Blob[] = [];
   for (let index = range.start; index <= range.end; index++) {
-    throwIfAborted(options.signal);
+    assertOutputActive(canvasOptions.signal);
     const canvas = await drawAsyncPage(plan.pages[index]!, index, canvasOptions, diagnostics);
-    try { blobs.push(await encodeCanvas(canvas, mime, quality, options.signal)); }
+    try { blobs.push(await encodeCanvas(canvas, mime, quality, canvasOptions.signal)); }
     finally { canvas.width = 0; canvas.height = 0; }
-    await outputCheckpoint(options, blobs.length, range.end - range.start + 1);
+    await outputCheckpoint(canvasOptions, blobs.length, range.end - range.start + 1);
   }
-  throwIfAborted(options.signal);
+  assertOutputActive(canvasOptions.signal);
   return { blobs, diagnostics };
 }
 
 function encodeCanvas(canvas: HTMLCanvasElement, mime: string, quality: number, signal?: AbortSignal): Promise<Blob> {
-  throwIfAborted(signal);
+  assertOutputActive(signal);
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
     signal?.addEventListener("abort", abort, { once: true });
@@ -496,7 +496,7 @@ export function renderPlanToCanvas(
   plan: RenderPlan,
   options: CanvasRenderOptions = {}
 ): CanvasRenderResult {
-  throwIfAborted(options.signal);
+  assertOutputActive(options.signal);
   if (typeof document === "undefined") {
     throw new Error("renderPlanToCanvas 需要浏览器环境（SSR 请在客户端钩子中调用）");
   }
@@ -514,7 +514,7 @@ export function renderPlanToCanvas(
   for (const entry of imageDiagnostics) { notifyOutputDiagnostic(entry, options); diagnostics.push(entry); }
   if (options.fidelity === "strict" && imageDiagnostics.length) throw new OutputFidelityError(diagnostics);
   for (let i = range.start; i <= range.end; i++) {
-    throwIfAborted(options.signal);
+    assertOutputActive(options.signal);
     const page = plan.pages[i]!;
     const { canvas, ctx } = createPageCanvas(page, dpr, dpi, options.maxCanvasPixels);
     for (const comp of page.components) {
@@ -536,7 +536,8 @@ function syncImageDiagnostics(plan: RenderPlan, start: number, end: number): Out
 /** Browser async raster output: waits for every image and preserves component paint order. */
 export async function renderPlanToCanvasAsync(plan: RenderPlan, options: AsyncCanvasRenderOptions = {}): Promise<CanvasRenderResult> {
   if (typeof document === "undefined") throw new Error("renderPlanToCanvasAsync 需要浏览器环境（Node 请使用 PDF 或 XLSX 输出）");
-  throwIfAborted(options.signal);
+  options = { ...options };
+  assertOutputActive(options.signal);
   const range = outputPageRange(plan.pages.length, options);
   const prepared = await resolvePlanAssets(plan, { ...options, format: "canvas" });
   plan = prepared.plan;
@@ -546,7 +547,7 @@ export async function renderPlanToCanvasAsync(plan: RenderPlan, options: AsyncCa
     for (let index = range.start; index <= range.end; index++) {
       canvases.push(await drawAsyncPage(plan.pages[index]!, index, options, diagnostics));
     }
-    throwIfAborted(options.signal);
+    assertOutputActive(options.signal);
     return { canvases, diagnostics };
   } catch (error) {
     for (const canvas of canvases) { canvas.width = 0; canvas.height = 0; }
@@ -554,39 +555,23 @@ export async function renderPlanToCanvasAsync(plan: RenderPlan, options: AsyncCa
   }
 }
 
-async function drawAsyncPage(page: PlanPage, pageIndex: number, options: AsyncCanvasRenderOptions, diagnostics: OutputDiagnostic[]): Promise<HTMLCanvasElement> {
+async function drawAsyncPage(page: PlanPage, pageIndex: number, options: AsyncCanvasRenderOptions, diagnostics: OutputDiagnostic[], reusable?: HTMLCanvasElement): Promise<HTMLCanvasElement> {
   const dpr = options.dpr ?? (typeof devicePixelRatio === "number" ? devicePixelRatio : 1);
   const dpi = options.dpi ?? 96;
   const fontFamily = options.fontFamily ?? DEFAULT_FONT_FAMILY;
   const images = await imagesForOutput(page, pageIndex, options, diagnostics);
-  throwIfAborted(options.signal);
-  const { canvas, ctx } = createPageCanvas(page, dpr, dpi, options.maxCanvasPixels);
+  assertOutputActive(options.signal);
+  const { canvas, ctx } = createPageCanvas(page, dpr, dpi, options.maxCanvasPixels, reusable);
   const pxPerMm = dpi / 25.4, measurer = options.measurer ?? heuristicMeasurer;
   try {
     if (densePaint(page.components)) await paintDensePage({ ctx, dpi, pxPerMm, fontFamily, measurer, images }, page, options);
     else for (const comp of page.components) drawComponent(ctx, comp, pxPerMm, dpi, fontFamily, measurer, images);
-    throwIfAborted(options.signal);
+    assertOutputActive(options.signal);
     return canvas;
   } catch (error) {
     canvas.width = 0; canvas.height = 0;
     throw error;
   }
-}
-
-async function imagesForOutput(page: PlanPage, pageIndex: number, options: AsyncCanvasRenderOptions, diagnostics: OutputDiagnostic[]): Promise<Map<string, CanvasImageSource>> {
-  const loader = options.imageLoader ?? loadCanvasImage;
-  return loadPageImages(page, async (source, signal) => {
-    try { return await loader(source, signal); }
-    catch (error) {
-      if (signal?.aborted) throw error;
-      const found = [...pageImageComponents(page)].find(({ component }) => component.imageData === source)!;
-      const { component: comp, componentIndex, componentPath } = found;
-      const entry: OutputDiagnostic = { code: "image-decode-failed", severity: "warning", format: "canvas", pageIndex, componentIndex, componentPath, kind: comp.kind, nid: comp.nid, message: "Image decoding failed; raster output was cancelled instead of omitting the image." };
-      diagnostics.push(entry);
-      notifyOutputDiagnostic(entry, options);
-      throw error;
-    }
-  }, options.signal);
 }
 
 export interface CanvasPagerOptions extends AsyncCanvasRenderOptions {
@@ -610,7 +595,7 @@ export interface CanvasPager {
  * Canvas 虚拟化分页器（大报表专用）：
  * - 视口窗口化：只绘制窗口内页，滚动复用页几何索引
  * - 画布池：保留可见页的画布，离开窗口的槽位优先复用
- * - 分帧：每帧最多 pagesPerFrame 页，滚动期间不产生长任务
+ * - 分帧：每帧最多开始 pagesPerFrame 页，密集网格在页内分段绘制
  *
  * 内存从 O(总页数) 降到 O(窗口+2×overscan)。
  */
@@ -620,9 +605,7 @@ export function createCanvasPager(
 ): CanvasPager {
   const dpr = options.dpr ?? (typeof devicePixelRatio === "number" ? devicePixelRatio : 1);
   const dpi = options.dpi ?? 96;
-  const pxPerMm = (dpi / 96) * PX_PER_MM_BASE;
-  const fontFamily = options.fontFamily ?? DEFAULT_FONT_FAMILY;
-  const measurer = options.measurer ?? heuristicMeasurer;
+  options = { ...options, dpr, dpi };
   const overscan = options.overscan ?? 1;
   const gapPx = Number.isFinite(options.gapPx) ? Math.max(0, options.gapPx!) : 18;
   const pagesPerFrame = Number.isFinite(options.pagesPerFrame) ? Math.max(1, Math.floor(options.pagesPerFrame!)) : 1;
@@ -640,57 +623,49 @@ export function createCanvasPager(
   let paintFrame = 0;
   let scrollFrame = 0;
   let queued: number[] = [];
-  let generation = 0;
-  let imageController = new AbortController();
+  const painting = new Map<number, AbortController>();
 
   function ensureLayout(): void {
     const vp = viewport!;
     vp.innerHTML = "";
-    contentEl = document.createElement("div");
+    contentEl = vp.ownerDocument.createElement("div");
     contentEl.style.cssText = `width:${maxPageWidthPx}px;margin:0 auto;`;
-    topSpacer = document.createElement("div");
-    bottomSpacer = document.createElement("div");
+    topSpacer = vp.ownerDocument.createElement("div");
+    bottomSpacer = vp.ownerDocument.createElement("div");
     contentEl.append(topSpacer, bottomSpacer);
     vp.appendChild(contentEl);
   }
 
   async function drawPageInto(slot: HTMLElement, pageIndex: number): Promise<void> {
-    const version = generation;
-    const signal = imageController.signal;
-    const prepared = await resolvePlanAssets(plan, { ...options, signal, format: "canvas", start: pageIndex, end: pageIndex });
-    const page = prepared.plan.pages[pageIndex]!;
-    const images = await imagesForOutput(page, pageIndex, { ...options, signal }, []);
-    if (version !== generation || !viewport) return;
-    const { widthPx: w, heightPx: h } = measurePageSizePx(page, dpi);
-    // 画布池：槽位内已有 canvas 则复用（重设尺寸即清空位图，避免重复分配大块内存）
-    let canvas = slot.firstElementChild as HTMLCanvasElement | null;
-    if (!canvas || canvas.tagName !== "CANVAS") {
-      canvas = document.createElement("canvas");
-      slot.innerHTML = "";
+    const controller = new AbortController();
+    painting.set(pageIndex, controller);
+    const request = { ...options, signal: controller.signal };
+    const diagnostics: OutputDiagnostic[] = [];
+    // A recycled bitmap belongs exclusively to this paint until all asynchronous work is done.
+    const canvas = slot.querySelector("canvas") ?? slot.ownerDocument.createElement("canvas");
+    canvas.remove();
+    try {
+      const page = await resolvePageAssets(plan, pageIndex, { ...request, format: "canvas" });
+      assertOutputActive(controller.signal);
+      await drawAsyncPage(page, pageIndex, request, diagnostics, canvas);
+      assertOutputActive(controller.signal);
+      canvas.dataset.canvasPage = String(pageIndex);
+      canvas.hidden = false;
       slot.appendChild(canvas);
+    } catch (error) {
+      canvas.width = canvas.height = 0;
+      if (controller.signal.aborted || diagnostics.length || error instanceof OutputAssetError || error instanceof OutputFidelityError) return;
+      notifyOutputDiagnostic({
+        code: "component-render-failed", severity: "warning", format: "canvas", pageIndex,
+        componentIndex: -1, kind: "page", message: "Canvas page could not be rendered."
+      }, { onDiagnostic: options.onDiagnostic });
+    } finally {
+      if (painting.get(pageIndex) === controller) painting.delete(pageIndex);
     }
-    const pixels = canvasPixelSize(page, dpr, dpi, options.maxCanvasPixels);
-    canvas.width = pixels.width;
-    canvas.height = pixels.height;
-    canvas.style.width = `${w}px`;
-    canvas.style.height = `${h}px`;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, w, h);
-    for (const comp of page.components) {
-      drawComponent(ctx, comp, pxPerMm, dpi, fontFamily, measurer, images);
-    }
-    canvas.dataset.canvasPage = String(pageIndex);
-    canvas.hidden = false;
-    slot.style.height = `${h}px`;
-    slot.style.width = `${w}px`;
   }
 
   function makeSlot(): HTMLElement {
-    const slot = document.createElement("div");
+    const slot = viewport!.ownerDocument.createElement("div");
     slot.style.cssText = `margin:0 auto ${gapPx}px;box-shadow:0 2px 8px rgba(0,0,0,.35);background:#fff;`;
     return slot;
   }
@@ -702,14 +677,17 @@ export function createCanvasPager(
   }
 
   function applyWindow(win: PageWindow): void {
-    generation++;
-    if (!options.signal?.aborted) { imageController.abort(); imageController = new AbortController(); }
     windowState.start = win.start + range.start;
     windowState.end = win.end + range.start;
     topSpacer!.style.height = `${win.padTopPx}px`;
     bottomSpacer!.style.height = `${win.padBottomPx}px`;
     const reusable: HTMLElement[] = [], next = new Map<number, HTMLElement>();
-    for (const [index, slot] of slots) if (index < windowState.start || index > windowState.end) reusable.push(slot);
+    for (const [index, slot] of slots) {
+      if (index >= windowState.start && index <= windowState.end) continue;
+      painting.get(index)?.abort();
+      painting.delete(index);
+      reusable.push(slot);
+    }
     queued = [];
     let preceding = topSpacer!;
     for (let index = windowState.start; index <= windowState.end; index++) {
@@ -721,7 +699,7 @@ export function createCanvasPager(
       next.set(index, slot);
       preceding = slot;
       const canvas = slot.firstElementChild as HTMLCanvasElement | null;
-      if (canvas?.dataset.canvasPage !== String(index)) {
+      if (!painting.has(index) && canvas?.dataset.canvasPage !== String(index)) {
         if (canvas) { canvas.hidden = true; delete canvas.dataset.canvasPage; }
         queued.push(index);
       }
@@ -732,21 +710,21 @@ export function createCanvasPager(
   }
 
   function scheduleFrame(): void {
-    if (paintFrame || queued.length === 0 || imageController.signal.aborted) return;
+    if (paintFrame || queued.length === 0 || options.signal?.aborted) return;
     paintFrame = requestAnimationFrame(() => {
       paintFrame = 0;
       let budget = pagesPerFrame;
       while (queued.length > 0 && budget-- > 0) {
         const pageIndex = queued.shift()!;
         const slot = slots.get(pageIndex);
-        if (slot) void drawPageInto(slot, pageIndex).catch(() => { /* imagesForOutput reports decode failures; aborts are expected on detach. */ });
+        if (slot) void drawPageInto(slot, pageIndex);
       }
       if (queued.length > 0) scheduleFrame();
     });
   }
 
   function onScroll(): void {
-    if (scrollFrame) return;
+    if (scrollFrame || options.signal?.aborted) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
       if (!viewport) return;
@@ -758,16 +736,11 @@ export function createCanvasPager(
   let resizeObserver: ResizeObserver | null = null;
 
   function destroy(): void {
-    generation++;
-    imageController.abort();
-    options.signal?.removeEventListener("abort", abortImages);
-    if (paintFrame) cancelAnimationFrame(paintFrame);
-    if (scrollFrame) cancelAnimationFrame(scrollFrame);
-    paintFrame = scrollFrame = 0;
+    stopPainting();
+    options.signal?.removeEventListener("abort", stopPainting);
     resizeObserver?.disconnect();
     resizeObserver = null;
     viewport?.removeEventListener("scroll", onScroll);
-    queued = [];
     slots.forEach(releaseSlot);
     slots.clear();
     contentEl?.remove();
@@ -781,11 +754,12 @@ export function createCanvasPager(
       if (typeof document === "undefined") {
         throw new Error("createCanvasPager 需要浏览器环境（SSR 请在客户端钩子中调用 attach）");
       }
-      throwIfAborted(options.signal);
-      collectOutputDiagnostics(plan, "canvas", options, undefined, range);
+      assertOutputActive(options.signal);
+      collectOutputDiagnostics(plan, "canvas", options, undefined, range, component => !!assetRendererFor(options, component));
+      for (let index = range.start; index <= range.end; index++) canvasPixelSize(plan.pages[index]!, dpr, dpi, options.maxCanvasPixels);
+      assertOutputActive(options.signal);
       if (viewport) destroy();
-      imageController = new AbortController();
-      options.signal?.addEventListener("abort", abortImages, { once: true });
+      options.signal?.addEventListener("abort", stopPainting, { once: true });
       viewport = vp;
       ensureLayout();
       vp.addEventListener("scroll", onScroll, { passive: true });
@@ -802,5 +776,12 @@ export function createCanvasPager(
     }
   };
 
-  function abortImages(): void { imageController.abort(options.signal?.reason); }
+  function stopPainting(): void {
+    if (paintFrame) cancelAnimationFrame(paintFrame);
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    paintFrame = scrollFrame = 0;
+    queued = [];
+    for (const controller of painting.values()) controller.abort(options.signal?.reason);
+    painting.clear();
+  }
 }

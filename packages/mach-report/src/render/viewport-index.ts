@@ -26,18 +26,23 @@ export function createGridViewportIndex(layout: GridLayout) {
     for (let row = box.ri; row < bottom; row++) rows[row]!.push(box);
   }
   for (const row of rows) row.sort((a, b) => a.xMm - b.xMm);
+  function collect(viewport: ReportViewport, found: Set<GridCellBox>): void {
+    checkedViewport(viewport);
+    const bottom = viewport.topMm + viewport.heightMm, right = viewport.leftMm + viewport.widthMm;
+    let rowIndex = firstAfter(layout.rows, viewport.topMm, axis => axis.pos + axis.size);
+    while (rowIndex < rows.length && layout.rows[rowIndex]!.pos <= bottom) {
+      const row = rows[rowIndex++]!;
+      let column = firstAfter(row, viewport.leftMm, box => box.xMm + box.widthMm);
+      while (column < row.length && row[column]!.xMm <= right) found.add(row[column++]!);
+    }
+  }
   return {
-    cells(viewport: ReportViewport): GridCellBox[] {
-      checkedViewport(viewport);
+    cells(areas: readonly ReportViewport[], pinned?: GridCellBox): Set<GridCellBox> {
+      // Merge scroll, frozen and editor anchors. Only changed windows need DOM ordering.
       const found = new Set<GridCellBox>();
-      const bottom = viewport.topMm + viewport.heightMm, right = viewport.leftMm + viewport.widthMm;
-      let rowIndex = firstAfter(layout.rows, viewport.topMm, axis => axis.pos + axis.size);
-      while (rowIndex < rows.length && layout.rows[rowIndex]!.pos <= bottom) {
-        const row = rows[rowIndex++]!;
-        let column = firstAfter(row, viewport.leftMm, box => box.xMm + box.widthMm);
-        while (column < row.length && row[column]!.xMm <= right) found.add(row[column++]!);
-      }
-      return [...found].sort((a, b) => a.ri - b.ri || a.ci - b.ci);
+      for (const area of areas) collect(area, found);
+      if (pinned) found.add(pinned);
+      return found;
     }
   };
 }

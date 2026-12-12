@@ -1,15 +1,14 @@
+import type { OutputDiagnostic, OutputDiagnosticOptions } from "../output/capabilities";
+import { notifyOutputDiagnostic } from "../output/diagnostic-notification";
+import { assertOutputActive, waitForOutput } from "../output/progress";
 import type { PlanPage, PlanComponent } from "../schema/render-plan";
 import { isImageBackedComponent } from "../schema/render-plan";
 
 export type CanvasImageLoader = (source: string, signal?: AbortSignal) => Promise<CanvasImageSource>;
 
-export function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-}
-
 /** Browser-only decoder. Remote URLs require an explicit, CORS-aware imageLoader adapter. */
 export const loadCanvasImage: CanvasImageLoader = (source, signal) => {
-  throwIfAborted(signal);
+  assertOutputActive(signal);
   if (!/^data:image\/(?:png|jpe?g|webp|gif|svg\+xml)[;,]/i.test(source)) {
     return Promise.reject(new TypeError("Canvas imageData must be an image data URL; provide imageLoader for other sources."));
   }
@@ -32,16 +31,6 @@ export const loadCanvasImage: CanvasImageLoader = (source, signal) => {
   });
 };
 
-function loadWithAbort(loader: CanvasImageLoader, source: string, signal?: AbortSignal): Promise<CanvasImageSource> {
-  throwIfAborted(signal);
-  if (!signal) return loader(source);
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve().then(() => loader(source, signal)).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-}
-
 export function* pageImageComponents(page: PlanPage): Generator<{ component: PlanComponent; componentIndex: number; componentPath: number[] }> {
   function* visit(component: PlanComponent, componentIndex: number, path: number[], ancestors: Set<PlanComponent>): Generator<{ component: PlanComponent; componentIndex: number; componentPath: number[] }> {
     if (ancestors.has(component)) throw new TypeError("Cyclic grid children cannot be rendered.");
@@ -52,13 +41,33 @@ export function* pageImageComponents(page: PlanPage): Generator<{ component: Pla
   for (const [index, component] of page.components.entries()) yield* visit(component, index, [], new Set());
 }
 /** Page-scoped cache bounds decoded image residency to the page currently being drawn. */
-export async function loadPageImages(page: PlanPage, loader: CanvasImageLoader, signal?: AbortSignal): Promise<Map<string, CanvasImageSource>> {
+export async function imagesForOutput(
+  page: PlanPage,
+  pageIndex: number,
+  options: OutputDiagnosticOptions & { imageLoader?: CanvasImageLoader },
+  diagnostics: OutputDiagnostic[]
+): Promise<Map<string, CanvasImageSource>> {
+  const { signal, imageLoader = loadCanvasImage } = options;
   const images = new Map<string, CanvasImageSource>();
-  for (const { component } of pageImageComponents(page)) {
-    if (!isImageBackedComponent(component) || images.has(component.imageData!)) continue;
-    images.set(component.imageData!, await loadWithAbort(loader, component.imageData!, signal));
+  for (const { component, componentIndex, componentPath } of pageImageComponents(page)) {
+    assertOutputActive(signal);
+    const source = component.imageData!;
+    if (images.has(source)) continue;
+    try {
+      images.set(source, await waitForOutput(imageLoader(source, signal), signal));
+    } catch (error) {
+      assertOutputActive(signal);
+      const entry: OutputDiagnostic = {
+        code: "image-decode-failed", severity: "warning", format: "canvas", pageIndex, componentIndex, componentPath,
+        kind: component.kind, nid: component.nid,
+        message: "Image decoding failed; raster output was cancelled instead of omitting the image."
+      };
+      diagnostics.push(entry);
+      notifyOutputDiagnostic(entry, options);
+      throw error;
+    }
   }
-  throwIfAborted(signal);
+  assertOutputActive(signal);
   return images;
 }
 

@@ -13,9 +13,9 @@ export interface ViewportGridMount {
   rowClass: string;
   body: HTMLElement;
   drawCell(box: GridCellBox): HTMLElement;
-  reuseKey?(box: GridCellBox): string | undefined;
-  reuseCell?(cell: HTMLElement, box: GridCellBox): boolean;
-  drawEdges(strokes: GridStroke[]): HTMLElement[];
+  reuseKey(box: GridCellBox): string | undefined;
+  reuseCell(cell: HTMLElement, box: GridCellBox): boolean;
+  drawEdge(stroke: GridStroke): HTMLElement;
   edgeHost: HTMLElement;
 }
 export interface PreviewFrozenPanes {
@@ -74,31 +74,62 @@ function rowElement(input: ViewportGridMount, rows: Map<number, HTMLTableRowElem
   }
   return row;
 }
-function reconcileCells(input: ViewportGridMount, boxes: GridCellBox[], cells: Map<GridCellBox, HTMLElement>, rows: Map<number, HTMLTableRowElement>): void {
-  const selected = new Set(boxes), rowIds = new Set(boxes.map(box => box.ri));
+function reconcileCells(input: ViewportGridMount, selected: Set<GridCellBox>, cells: Map<GridCellBox, HTMLElement>, rows: Map<number, HTMLTableRowElement>): void {
   const recycled = new Map<string, HTMLElement[]>();
   for (const [box, cell] of cells) if (!selected.has(box)) {
     cell.remove(); cells.delete(box);
-    const key = input.reuseKey?.(box);
-    if (key !== undefined) { const pool = recycled.get(key) ?? []; pool.push(cell); recycled.set(key, pool); }
+    const key = input.reuseKey(box);
+    if (key !== undefined) {
+      const pool = recycled.get(key) ?? [];
+      pool.push(cell); recycled.set(key, pool);
+    }
   }
-  for (const [index, row] of rows) if (!rowIds.has(index)) { row.remove(); rows.delete(index); }
+
+  // Sort once across all panes. Insert new cells at their final position
+  // so reverse scrolling never detaches an overlapping cell or its focused editor.
+  const boxes = [...selected].sort((a, b) => a.ri - b.ri || a.ci - b.ci);
+  const rowCells = new Map<number, HTMLElement[]>();
   for (const box of boxes) {
     let cell = cells.get(box);
     if (!cell) {
-      const key = input.reuseKey?.(box), previous = key === undefined ? undefined : recycled.get(key)?.pop();
-      cell = previous && input.reuseCell?.(previous, box) ? previous : input.drawCell(box);
+      const key = input.reuseKey(box);
+      const match = key === undefined ? undefined : recycled.get(key)?.pop();
+      cell = match && input.reuseCell(match, box) ? match : input.drawCell(box);
       cell.setAttribute("aria-colindex", String(box.ci + 1)); cells.set(box, cell);
     }
-    const row = rowElement(input, rows, box.ri);
-    // appendChild preserves the node, editor and listeners when a cell remains visible.
-    if (cell.parentElement !== row) row.appendChild(cell);
+    const list = rowCells.get(box.ri);
+    if (list) list.push(cell);
+    else rowCells.set(box.ri, [cell]);
   }
-  const rowCells = new Map<number, HTMLElement[]>();
-  for (const box of boxes) { const list = rowCells.get(box.ri) ?? []; list.push(cells.get(box)!); rowCells.set(box.ri, list); }
-  for (const [index, list] of rowCells) orderChildren(rows.get(index)!, list);
-  orderChildren(input.body, [...rowIds].sort((a, b) => a - b).map(index => rows.get(index)!));
+  for (const [index, row] of rows) if (!rowCells.has(index)) { row.remove(); rows.delete(index); }
+  const orderedRows: HTMLElement[] = [];
+  for (const [index, list] of rowCells) {
+    const row = rowElement(input, rows, index);
+    orderChildren(row, list);
+    orderedRows.push(row);
+  }
+  orderChildren(input.body, orderedRows);
 }
+
+function cellsChanged(selected: ReadonlySet<GridCellBox>, cells: ReadonlyMap<GridCellBox, HTMLElement>): boolean {
+  if (selected.size !== cells.size) return true;
+  for (const box of selected) if (!cells.has(box)) return true;
+  return false;
+}
+
+function reconcileEdges(input: ViewportGridMount, strokes: GridStroke[], lines: Map<GridStroke, HTMLElement>): void {
+  const visible = new Set(strokes);
+  for (const [stroke, line] of lines) if (!visible.has(stroke)) {
+    line.remove(); lines.delete(stroke);
+  }
+  const ordered = strokes.map(stroke => {
+    let line = lines.get(stroke);
+    if (!line) { line = input.drawEdge(stroke); lines.set(stroke, line); }
+    return line;
+  });
+  orderChildren(input.edgeHost, ordered);
+}
+
 function orderChildren(parent: HTMLElement, elements: HTMLElement[]): void {
   let next = parent.firstElementChild;
   for (const element of elements) {
@@ -125,12 +156,8 @@ function mountGrid(input: ViewportGridMount): MountedGrid {
   const index = createGridViewportIndex(layout), cells = new Map<GridCellBox, HTMLElement>(), rows = new Map<number, HTMLTableRowElement>();
   const edges = createGridStrokeViewportIndex(resolveGridStrokes(layout, input.component));
   input.table.setAttribute("aria-rowcount", String(layout.rows.length)); input.table.setAttribute("aria-colcount", String(layout.columns.length));
-  let previous = "", previousEdges = "";
-  function visibleBoxes(window: ReportViewport, viewportWidthMm: number, activeHeaderHeight: number, frozen?: PreviewFrozenPanes): GridCellBox[] {
-    const boxes = new Set<GridCellBox>();
-    for (const area of frozenWindows(window, layout, frozen ?? {}, viewportWidthMm, activeHeaderHeight)) for (const box of index.cells(area)) boxes.add(box);
-    return [...boxes];
-  }
+  // The page owns its layout and strokes. References remain stable through text-only edits.
+  const lines = new Map<GridStroke, HTMLElement>();
   function textWrites(changes: GridTextDelta["cells"]): TextWrite[] | undefined {
     const result: TextWrite[] = [];
     for (const { column, before, after } of changes) {
@@ -145,17 +172,17 @@ function mountGrid(input: ViewportGridMount): MountedGrid {
   return { component: input.component, textWrites, update(viewport, retained, frozen) {
     const window = localViewport(viewport, input.component);
     const activeHeaderHeight = frozen?.freezeHeaders ? fittingHeaderHeight(headerHeightMm, frozen.maxHeaderHeightMm ?? Infinity) : 0;
-    const boxes = visibleBoxes(window, viewport.widthMm, activeHeaderHeight, frozen), pinned = retained && byAddress.get(`${retained.rowIndex}:${retained.columnIndex}`);
-    if (pinned && !boxes.includes(pinned)) boxes.push(pinned);
-    boxes.sort((a, b) => a.ri - b.ri || a.ci - b.ci);
-    const key = boxes.map(box => `${box.ri}:${box.ci}`).join(";");
+    const areas = frozenWindows(window, layout, frozen ?? {}, viewport.widthMm, activeHeaderHeight);
+    const pinned = retained && byAddress.get(`${retained.rowIndex}:${retained.columnIndex}`);
+    const boxes = index.cells(areas, pinned);
     // A frozen list header keeps its real border strokes when the body scrolls beyond its original Y position.
     const edgeWindow = activeHeaderHeight && input.component.table?.role === "header"
       ? { ...window, topMm: 0, heightMm: input.component.heightMm } : window;
-    const visibleEdges = edges(edgeWindow), edgeKey = visibleEdges.map(edge => `${edge.kind}:${edge.pos}:${edge.from}:${edge.to}`).join(";");
-    const changed = key !== previous, edgesChanged = edgeKey !== previousEdges;
-    if (changed) { previous = key; reconcileCells(input, boxes, cells, rows); }
-    if (edgesChanged) { previousEdges = edgeKey; input.edgeHost.replaceChildren(...input.drawEdges(visibleEdges)); }
+    const visibleEdges = edges(edgeWindow);
+    const changed = cellsChanged(boxes, cells);
+    const edgesChanged = visibleEdges.length !== lines.size || visibleEdges.some(edge => !lines.has(edge));
+    if (changed) reconcileCells(input, boxes, cells, rows);
+    if (edgesChanged) reconcileEdges(input, visibleEdges, lines);
     return changed || edgesChanged;
   } };
 }

@@ -1,6 +1,53 @@
 import { expect, test } from "@playwright/test";
+import { fileURLToPath } from "node:url";
 
 test.describe("Canvas 渲染后端", () => {
+  test("慢速图片跨窗口只加载一次，旧页迟到也不会覆盖复用的画布", async ({ page }) => {
+    await page.goto("http://localhost:8610");
+    const coreUrl = `/@fs${fileURLToPath(new URL("../packages/mach-report/src/index.ts", import.meta.url))}`;
+    const result = await page.evaluate(async url => {
+      const { createCanvasPager } = await import(url) as typeof import("../packages/mach-report/src/index");
+      const host = document.createElement("div");
+      host.style.cssText = "height:180px;width:200px;overflow:auto;position:fixed;inset:0;";
+      document.body.append(host);
+      const pages = Array.from({ length: 6 }, (_, index) => ({
+        pageWidthMm: 25.4, pageHeightMm: 25.4,
+        components: [{ kind: "image" as const, imageData: String(index), leftMm: 0, topMm: 0, widthMm: 25.4, heightMm: 25.4 }]
+      }));
+      const starts: number[] = [], aborted: number[] = [];
+      const pending: Array<() => void> = [];
+      const pager = createCanvasPager({ schemaVersion: "test", pages }, {
+        start: 1, dpr: 1, overscan: 0, gapPx: 0, pagesPerFrame: 2,
+        imageLoader: (source, signal) => new Promise(resolve => {
+          const index = Number(source);
+          starts.push(index);
+          signal?.addEventListener("abort", () => aborted.push(index), { once: true });
+          const image = document.createElement("canvas");
+          image.width = image.height = 1;
+          const ctx = image.getContext("2d")!;
+          ctx.fillStyle = `rgb(${index * 30},0,0)`;
+          ctx.fillRect(0, 0, 1, 1);
+          pending.push(() => resolve(image));
+        })
+      });
+      const until = async (ready: () => boolean) => {
+        for (let frame = 0; frame < 120 && !ready(); frame++) await new Promise(requestAnimationFrame);
+        if (!ready()) throw new Error("Canvas page never became ready");
+      };
+      try {
+        pager.attach(host);
+        await until(() => starts.includes(2));
+        host.scrollTop = 96;
+        await until(() => starts.includes(3));
+        pending.reverse().forEach(finish => finish());
+        await until(() => host.querySelectorAll("canvas[data-canvas-page]").length === 2);
+        const pixels = [...host.querySelectorAll("canvas")].map(canvas => canvas.getContext("2d")!.getImageData(20, 20, 1, 1).data[0]);
+        return { starts, aborted: [...aborted], pixels };
+      } finally { pager.destroy(); host.remove(); }
+    }, coreUrl);
+    expect(result).toEqual({ starts: [1, 2, 3], aborted: [1], pixels: [60, 90] });
+  });
+
   test("位图渲染非空白（像素统计断言）", async ({ page }) => {
     await page.goto("http://localhost:8610");
     await expect(page.getByText("产品出库单")).toBeVisible({ timeout: 10000 });

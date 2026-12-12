@@ -1,4 +1,4 @@
-import { observeOutput } from "../output/progress";
+import { forwardOutputAbort, observeOutput } from "../output/progress";
 import { createReportRuntime, enforcePrepared } from "../server/runtime";
 import { DEFAULT_REPORT_RUNTIME_BUDGET, assertBudget, controlled, ReportRuntimeError, throwIfAborted, validateBudget } from "../server/control";
 import { assertPreparedOutputBudget, snapshotPdfFonts, capturePreparedHandoff, snapshotXlsxOptions } from "../server/prepared";
@@ -85,9 +85,9 @@ export function createAutoExporterController(options: ReportExportExecutionOptio
       throwIfAborted(input.signal);
       if (active.size >= 2) throw new ReportRuntimeError("queue-full", "同时导出的任务已达 2 个，请等待完成后重试");
       const controller = new AbortController(); active.add(controller);
-      const abort = () => controller.abort(input.signal?.reason); input.signal?.addEventListener("abort", abort, { once: true });
+      const stopForwarding = forwardOutputAbort(input.signal, controller);
       try { return await execute({ ...input, signal: controller.signal }, localOverride); }
-      finally { input.signal?.removeEventListener("abort", abort); active.delete(controller); }
+      finally { stopForwarding(); active.delete(controller); }
     },
     cancel() { for (const controller of active) controller.abort(); },
     dispose() { closed = true; for (const controller of active) controller.abort(); }

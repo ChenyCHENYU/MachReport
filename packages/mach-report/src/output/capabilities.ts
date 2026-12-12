@@ -43,7 +43,11 @@ export class OutputFidelityError extends Error {
   }
 }
 
-type DiagnosticSink = Pick<ReturnType<typeof createDiagnosticCollector<OutputDiagnostic>>, "push">;
+interface DiagnosticSink {
+  push(diagnostic: OutputDiagnostic): void;
+  /** Windowed previews resolve available image renderers only when a page enters the window. */
+  canRenderImage?: (component: PlanComponent) => boolean;
+}
 
 const VECTOR_KINDS = new Set(["text", "rect", "line", "ellipse"]);
 const IMAGE_KINDS = new Set(["image", "chart", "barcode", "qrcode"]);
@@ -116,7 +120,9 @@ function collectComponentDiagnostics(comp: PlanComponent, format: OutputFormat, 
     if (ancestors.has(comp)) return;
     const visited = new Set(ancestors).add(comp);
     const issue = componentIssue(comp, format);
-    if (issue) diagnostics.push({ ...diagnostic(comp, format, pageIndex, componentIndex, issue), componentPath });
+    if (issue && !(issue.code === "missing-image" && diagnostics.canRenderImage?.(comp))) {
+      diagnostics.push({ ...diagnostic(comp, format, pageIndex, componentIndex, issue), componentPath });
+    }
     const styleMessage = unsupportedStyle(comp.style, format);
     if (styleMessage) diagnostics.push({ ...diagnostic(comp, format, pageIndex, componentIndex, { code: "unsupported-style", message: styleMessage }), componentPath });
     collectRichStyleDiagnostics(comp, format, pageIndex, componentIndex, diagnostics, componentPath);
@@ -180,14 +186,14 @@ export function inspectOutputCapabilitiesSummary(plan: RenderPlan, format: Outpu
 }
 
 /** Shared codec sink; default detail semantics remain complete unless explicitly bounded. */
-export function collectOutputDiagnostics(plan: RenderPlan, format: OutputFormat, options: OutputDiagnosticOptions, initial?: { diagnostics: readonly OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }, range?: OutputPageRange) {
+export function collectOutputDiagnostics(plan: RenderPlan, format: OutputFormat, options: OutputDiagnosticOptions, initial?: { diagnostics: readonly OutputDiagnostic[]; diagnosticSummary?: DiagnosticSummary<OutputDiagnostic> }, range?: OutputPageRange, canRenderImage?: DiagnosticSink["canRenderImage"]) {
   assertOutputActive(options.signal);
   const collector = createDiagnosticCollector<OutputDiagnostic>(options.diagnosticLimit);
   if (initial?.diagnosticSummary) collector.merge(initial.diagnosticSummary);
   else initial?.diagnostics.forEach(entry => collector.push(entry));
   const initialCount = collector.entries.length;
   const initialEntries = options.diagnosticLimit === undefined ? undefined : new Set(collector.entries);
-  visitOutputCapabilities(plan, format, { push: entry => {
+  visitOutputCapabilities(plan, format, { canRenderImage, push: entry => {
     assertOutputActive(options.signal);
     collector.push(entry);
   } }, range);

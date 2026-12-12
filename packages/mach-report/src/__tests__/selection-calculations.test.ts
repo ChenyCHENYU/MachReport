@@ -42,6 +42,12 @@ describe("read-only selection calculations", () => {
     const plan = planOf(component([[{ value: 0.1 }, { value: 0.2 }]]));
     expect(await calculateReportSelection(plan, range(0, 1), { precision: 4 })).toMatchObject({ formatted: "0.3000", numericCells: 2 });
   });
+  it("retains a cent between offsetting amounts in the selection and its formula", async () => {
+    const plan = planOf(component([[{ value: 1e15 }, { value: 0.01 }, { value: -1e15 }]]));
+    expect(await calculateReportSelection(plan, range(0, 2))).toMatchObject({ value: 0.01, formatted: "0.01" });
+    expect(await calculateReportSelection(plan, range(0, 2), { operation: "expression", expression: "AVG * COUNT" }))
+      .toMatchObject({ formatted: "0.01" });
+  });
   it("handles even median and no numeric data without invented zeros", async () => {
     const plan = planOf(component([[{ value: 4 }, { value: 1 }, { value: 3 }, { value: 2 }]]));
     expect(await calculateReportSelection(plan, range(0, 3), { operation: "median" })).toMatchObject({ value: 2.5 });

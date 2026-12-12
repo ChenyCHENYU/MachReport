@@ -25,6 +25,30 @@ function withTextEdits(before: PlanPage, edits: ReadonlyArray<readonly [number, 
   return { ...before, components: [title!, { ...body!, grid: { ...grid, cells: [row] } }] };
 }
 describe("two-dimensional preview window", () => {
+  it("retains overlapping strokes and matches a fresh window after reverse scrolling and leaving the grid", () => {
+    const input = editFixture();
+    input.components[1]!.grid!.cells[0]![10]!.style = { borderColor: "#158040", lineWidthPt: 2 };
+    const renderer = createPageViewportRenderer(input, 96, {}, document);
+    const window = { leftMm: 70, topMm: 0, widthMm: 80, heightMm: 60 };
+    const lines = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(".mr-grid-edge")];
+    renderer.update(window);
+    let previous = new Map(lines(renderer.element).map(line => [line.style.cssText, line]));
+    expect(previous.size).toBeGreaterThan(5);
+    for (const leftMm of [100, 70, 2500, 70]) {
+      const current = { ...window, leftMm };
+      expect(renderer.update(current)).toBe(true);
+      expect(renderer.update(current)).toBe(false);
+      const fresh = createPageViewportRenderer(input, 96, {}, document);
+      fresh.update(current);
+      const next = lines(renderer.element);
+      expect(next.map(line => line.style.cssText)).toEqual(lines(fresh.element).map(line => line.style.cssText));
+      const overlap = next.filter(line => previous.has(line.style.cssText));
+      if (next.length && previous.size) expect(overlap.length).toBeGreaterThan(0);
+      for (const line of overlap) expect(line === previous.get(line.style.cssText)).toBe(true);
+      previous = new Map(next.map(line => [line.style.cssText, line]));
+    }
+  });
+
   it("unions frozen headers and columns with the window, keeping real cells and bounded DOM", () => {
     const input = page(), before = JSON.stringify(input), view = createPageViewportRenderer(input, 96, {}, document);
     const frozen = { frozenColumns: 2, freezeHeaders: true };
@@ -125,8 +149,9 @@ describe("two-dimensional preview window", () => {
   it("includes merged anchors outside both window axes and rejects invalid windows", () => {
     const layout = resolveGridLayout({ cells: [[{ text: "merged", colSpan: 3, rowSpan: 3 }], [], [], [{ text: "end" }]], colWidthsMm: [10, 10, 10], rowHeightsMm: [10, 10, 10, 10] }, 30, 40);
     const index = createGridViewportIndex(layout);
-    expect(index.cells({ leftMm: 24, topMm: 24, widthMm: 1, heightMm: 1 }).map(box => box.cell.text)).toEqual(["merged"]);
-    expect(index.cells({ leftMm: 100, topMm: 100, widthMm: 1, heightMm: 1 })).toEqual([]);
+    const intersecting = { leftMm: 24, topMm: 24, widthMm: 1, heightMm: 1 };
+    expect([...index.cells([intersecting, { ...intersecting, topMm: 5 }])].map(box => box.cell.text)).toEqual(["merged"]);
+    expect(index.cells([{ leftMm: 100, topMm: 100, widthMm: 1, heightMm: 1 }]).size).toBe(0);
     expect(() => checkedViewport({ leftMm: NaN, topMm: 0, widthMm: 10, heightMm: 10 })).toThrow(RangeError);
     expect(() => checkedViewport({ leftMm: 0, topMm: 0, widthMm: -1, heightMm: 10 })).toThrow(RangeError);
   });

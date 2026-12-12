@@ -164,6 +164,32 @@ it("decorates newly windowed frozen cells synchronously without another per-page
   f.scope.stop(); expect(f.root.querySelectorAll(".mrp-cell-frozen")).toHaveLength(0);
 });
 
+it("leaves nested grid cells in their own coordinates when a frozen window reveals them", () => {
+  const f = fixture();
+  const input: RenderPlan = { schemaVersion: "nested", pages: [{ layout: "wide", pageWidthMm: 300, pageHeightMm: 60, components: [{
+    kind: "rect", leftMm: 0, topMm: 0, widthMm: 300, heightMm: 60,
+    grid: { colWidthsMm: [30, 120, 150], rowHeightsMm: [10, 50], cells: [
+      [{ text: "编号" }, { text: "类型" }, { text: "明细" }],
+      [{ text: "01" }, { text: "材料" }, { children: [{
+        kind: "rect", leftMm: 5, topMm: 5, widthMm: 120, heightMm: 20,
+        grid: { cells: [[{ text: "A" }, { text: "B" }], [{ text: "1" }, { text: "2" }]] }
+      }] }]
+    ] }
+  }] }] };
+  const view = createPageViewportRenderer(input.pages[0]!, 96, {}, document);
+  const area = { leftMm: 0, topMm: 0, widthMm: 60, heightMm: 60 };
+  view.update(area, undefined, f.options);
+  f.planRef.value = input; f.holder.replaceChildren(view.element); f.frozen.refresh();
+  expect(view.element.querySelector("td table")).toBeNull();
+  view.update({ ...area, leftMm: 200 }, undefined, f.options);
+  const nested = view.element.querySelector<HTMLTableElement>("td table")!;
+  const original = nested.outerHTML;
+  f.frozen.mounted(f.holder);
+  expect(view.element.querySelectorAll(".mrp-cell-frozen")).toHaveLength(3);
+  expect(nested.outerHTML).toBe(original);
+  f.scope.stop();
+});
+
 it("keeps focused cells in their own pane and removes focus-layer overrides when freezing is disabled", () => {
   const f = fixture();
   const corner = f.root.querySelector<HTMLElement>('[data-mr-component-index="0"] td[data-mr-column-index="0"]')!;

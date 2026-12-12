@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { runReportBatch, snapshotReportBatchCases, type ReportBatchCase, type ReportBatchProgress } from "../server/batch";
 import { createReportRuntime } from "../server/runtime";
@@ -15,6 +16,29 @@ function fixture() {
   return { query, runtime, store, service };
 }
 describe("batch execution and immutable report instances", () => {
+  it("preserves the submitted stop policy and detaches its own signal when a host reuses options", async () => {
+    const original = new AbortController();
+    const options = { concurrency: 1, failure: "stop" as "stop" | "continue", signal: original.signal };
+    const cases = ["a", "b"].map(id => ({ id, params: {} }));
+    const pending = runReportBatch(cases, async () => { throw new Error("failed"); }, options);
+    options.failure = "continue";
+    options.signal = new AbortController().signal;
+    expect((await pending).map(entry => entry.status)).toEqual(["failed", "cancelled"]);
+    expect(getEventListeners(original.signal, "abort")).toHaveLength(0);
+  });
+
+  it("keeps the other receipts when a provider rejects with an unprintable object", async () => {
+    const cases = ["a", "b"].map(id => ({ id, params: {} }));
+    const results = await runReportBatch(cases, async ({ id }) => {
+      if (id === "a") throw Object.create(null);
+      return "saved";
+    });
+    expect(results).toMatchObject([
+      { id: "a", status: "failed", error: { name: "Error", message: expect.any(String) } },
+      { id: "b", status: "completed", value: "saved" },
+    ]);
+  });
+
   it("rejects unsafe IDs and accessor-bearing cases before any execution or initial snapshot allocation", async () => {
     const execute = vi.fn(async () => 0), getter = vi.fn(() => ({ month: "2026-10" }));
     expect(() => checkInstanceIdentity("plant", "unsafe\n")).toThrow(expect.objectContaining({ code: "input" }));

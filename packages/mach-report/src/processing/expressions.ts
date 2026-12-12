@@ -1,6 +1,7 @@
 import { REPORT_EXPRESSION_FUNCTIONS, evaluateScalarFunction, type ReportExpressionOperation } from "./expression-functions";
 import { compileReportPredicate, reportPredicateFields, type ReportPredicate } from "./predicate";
 import { aggregateRows, type AggregateOperation } from "./aggregate";
+import { sumNumbers } from "./compensated-sum";
 import {
   addDecimal,
   divideDecimal,
@@ -52,7 +53,7 @@ function numeric(values: unknown[]): number[] {
 function calculateNumber(op: string, values: unknown[]): number {
   const numbers = numeric(values);
   let result: number;
-  if (op === "add") result = numbers.reduce((a, b) => a + b, 0);
+  if (op === "add") result = sumNumbers(numbers);
   else if (op === "multiply") result = numbers.reduce((a, b) => a * b, 1);
   else if (op === "subtract") result = numbers[0]! - numbers[1]!;
   else {

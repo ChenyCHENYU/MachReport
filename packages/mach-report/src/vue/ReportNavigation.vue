@@ -10,7 +10,7 @@ import { usePopoverBounds } from "./composables/usePopoverBounds";
 const props = defineProps<{ sections: readonly ReportSection[]; currentPage: number; messages: MachReportMessages; busy: boolean; plan?: RenderPlan | null; compact?: boolean }>();
 const emit = defineEmits<{ (e: "goto", page: number): void; (e: "locate", field: string): void; (e: "locate-target", target: ReportColumnTarget): void }>();
 const controls = useColumnDirectory({ plan: () => props.plan, sections: () => props.sections, busy: () => props.busy, locate: (target) => emit("locate-target", target), locateField: (field) => emit("locate", field) });
-const { root, trigger, panel, opened, field, active, directory, matches, candidates, groups, listId } = controls;
+const { root, trigger, panel, opened, field, active, results, directory, matches, candidates, groups, listId } = controls;
 const popupStyle = usePopoverBounds(opened, root);
 const hasFields = computed(() => directory.value.length > 0 || !props.plan || props.plan.pages.some(page => page.components.some(component => component.table?.columnKeys.length)));
 const labels = computed(() => ({ columnDirectory: "字段目录", columnSearch: "搜索列名或字段", columnNoMatches: "未找到匹配字段", columnResults: "匹配字段", ...props.messages }));
@@ -32,11 +32,19 @@ function sectionActive(index: number): boolean {
           <input v-model="field" type="search" autocomplete="off" spellcheck="false" role="combobox" :aria-label="labels.columnSearch" :placeholder="labels.columnSearch" aria-autocomplete="list" aria-expanded="true" :aria-controls="listId" :aria-activedescendant="candidates.length ? `${listId}-${active}` : undefined" :disabled="busy" @keydown="controls.onSearchKeydown" />
           <button v-if="field" class="mrp-column-clear" type="button" :aria-label="messages.clearSearch ?? '清除搜索'" @click="controls.clear"><ReportIcon name="close" :size="13" /></button>
         </form>
-        <div :id="listId" class="mrp-column-results" role="listbox" :aria-label="labels.columnResults">
+        <div :id="listId" ref="results" class="mrp-column-results" role="listbox" :aria-label="labels.columnResults">
           <p v-if="!candidates.length" class="mrp-column-empty" role="status"><ReportIcon name="search" :size="22" />{{ labels.columnNoMatches }}</p>
           <section v-for="group in groups" :key="group.label" role="group" :aria-label="group.label">
             <strong>{{ group.label }}</strong>
-            <button v-for="item in group.items" :id="`${listId}-${controls.candidateIndex(item.key)}`" :key="item.key" type="button" role="option" tabindex="-1" :class="{ 'mrp-column-active': controls.candidateIndex(item.key) === active }" :aria-selected="controls.candidateIndex(item.key) === active" :disabled="busy" @pointermove="active = controls.candidateIndex(item.key)" @mousedown.prevent @click="controls.choose(item)"><span>{{ item.label }}<code :title="item.field">{{ item.field }}</code></span><ReportIcon name="arrow-right" :size="14" /></button>
+            <button
+              v-for="{ item, index } in group.items" :id="`${listId}-${index}`" :key="item.key"
+              type="button" role="option" tabindex="-1" :class="{ 'mrp-column-active': index === active }"
+              :aria-selected="index === active" :disabled="busy" @pointermove="active = index"
+              @mousedown.prevent @click="controls.choose(item)"
+            >
+              <span>{{ item.label }}<code :title="item.field">{{ item.field }}</code></span>
+              <ReportIcon name="arrow-right" :size="14" />
+            </button>
           </section>
         </div>
         <p class="mrp-column-help" role="status">{{ matches.length > candidates.length ? moreResults : messages.columnSearchShortcut ?? '↑ ↓ 选择 · Enter 定位' }}</p>

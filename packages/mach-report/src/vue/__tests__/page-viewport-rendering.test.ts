@@ -17,13 +17,40 @@ function tick(): void {
   if (!next) throw new Error("No scheduled frame");
   frames.delete(next[0]); next[1](0);
 }
-function mountViewport(root: Ref<HTMLElement | null>, viewport: Ref<HTMLElement | null>, createRenderer: () => void): VueWrapper {
+function mountViewport(root: Ref<HTMLElement | null>, viewport: Ref<HTMLElement | null>, createRenderer: () => void, count = 1): VueWrapper {
   const wrapper = mount(defineComponent({ setup() {
     createRenderer();
-    return () => h("div", { ref: viewport }, [h("main", { ref: root }, [h("div", { class: "mrp-page-holder", "data-page": "1" })])]);
+    return () => h("div", { ref: viewport }, [h("main", { ref: root }, Array.from({ length: count }, (_, i) =>
+      h("div", { class: "mrp-page-holder", "data-page": String(i + 1) })))]);
   } }), { attachTo: document.body });
   wrappers.push(wrapper); return wrapper;
 }
+
+it("reads shared viewport dimensions only once before updating adjacent pages on scroll", async () => {
+  const root = ref<HTMLElement | null>(null), viewport = ref<HTMLElement | null>(null);
+  const page = { layout: "wide" as const, pageWidthMm: 2000, pageHeightMm: 100, components: [{
+    kind: "rect" as const, leftMm: 0, topMm: 0, widthMm: 2000, heightMm: 100,
+    grid: { cells: Array.from({ length: 12 }, () => Array.from({ length: 100 }, () => ({ text: "X" }))) }
+  }] };
+  const plan = shallowRef<RenderPlan | null>(null);
+  let renderer!: ReturnType<typeof usePageRendering>;
+  const events: string[] = [];
+  mountViewport(root, viewport, () => {
+    renderer = usePageRendering({ plan, root, viewport, pages: () => [{ index: 0 }, { index: 1 }], priority: () => 0,
+      focusToken: () => null, query: () => "", zoom: () => 1, loading: () => "", clear() {}, highlight() {},
+      mounted() { events.push("mount"); }, ready() {}, error: cause => { throw cause; } });
+  }, 2);
+  Object.defineProperties(viewport.value!, {
+    clientWidth: { get() { events.push("read"); return 240; } },
+    clientHeight: { get() { events.push("read"); return 160; } }
+  });
+  plan.value = { schemaVersion: "fixture", pages: [page, page] };
+  await nextTick(); tick();
+  events.length = 0;
+  viewport.value!.getBoundingClientRect = () => ({ left: 1500, top: 0 } as DOMRect);
+  renderer.refreshViewport(); tick();
+  expect(events).toEqual(["read", "read", "mount", "mount"]);
+});
 
 it("retains a disabled, unfocused editor during scrolling and keeps search windowed after it closes", async () => {
   const root = ref<HTMLElement | null>(null), viewport = ref<HTMLElement | null>(null), query = ref("");

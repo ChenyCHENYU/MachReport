@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { getEventListeners } from "node:events";
+import { describe, expect, it, vi } from "vitest";
 import { createReportTaskQueue } from "../server/task-queue";
 
 function deferred<T>() {
@@ -9,6 +10,25 @@ function deferred<T>() {
 }
 const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
 describe("有界可取消报表任务队列", () => {
+  it("宿主复用配置时，任务事件和取消监听仍属于入队时的请求", async () => {
+    const controller = new AbortController(), onEvent = vi.fn();
+    const options = { signal: controller.signal, onEvent };
+    const queue = createReportTaskQueue();
+    const task = queue.enqueue(({ onEvent, taskId }) => {
+      onEvent({ taskId, stage: "layout", status: "completed", completed: 1, total: 1 });
+    }, options);
+    options.signal = new AbortController().signal;
+    options.onEvent = vi.fn();
+    await task.result;
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(options.onEvent).not.toHaveBeenCalled();
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    task.event!.status = "failed";
+    task.progress!.completed = 9;
+    expect(task.event!.status).toBe("completed");
+    expect(task.progress!.completed).toBe(1);
+  });
+
   it("限制并发和排队长度，运行进度可读取且取消后不提前释放仍运行的槽位", async () => {
     const queue = createReportTaskQueue({ concurrency: 1, maxQueued: 1 });
     const running = deferred<number>();

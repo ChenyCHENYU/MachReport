@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount, type VueWrapper } from "@vue/test-utils";
 import { nextTick } from "vue";
-import { createTableTemplate, paginateTemplate } from "../../index";
+import { createTableTemplate, paginateTemplate, type RenderPlan } from "../../index";
 import { DEFAULT_MESSAGES } from "../config";
 import ReportToolbar from "../ReportToolbar.vue";
 import ReportNavigation from "../ReportNavigation.vue";
@@ -20,6 +20,9 @@ function toolbar() {
 function navigation(columnCount = 3) {
   const columns = Array.from({ length: columnCount }, (_, index) => ({ field: `metric_${index}`, header: `指标 ${index}` }));
   const plan = paginateTemplate(createTableTemplate({ title: "钢种统计", columns }), { detail: [] }).plan;
+  return mountNavigation(plan);
+}
+function mountNavigation(plan: RenderPlan) {
   const wrapper = mount(ReportNavigation, { attachTo: document.body, props: { sections: [], currentPage: 1, messages: DEFAULT_MESSAGES, busy: false, plan } });
   wrappers.push(wrapper); return wrapper;
 }
@@ -132,6 +135,51 @@ describe("unified field directory", () => {
     await trigger.trigger("click");
     document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })); await nextTick();
     expect(wrapper.find(".mrp-column-directory").exists()).toBe(false);
+  });
+  it("follows the visible group order when a later table shares the first table's title", async () => {
+    const plan = paginateTemplate(createTableTemplate({ title: "产量", columns: [{ header: "炉号", field: "heat" }] }), { detail: [] }).plan;
+    const page = plan.pages[0]!;
+    const header = page.components.find(component => component.table?.role === "header")!;
+    for (const [id, title] of [["cost", "成本"], ["output2", "产量"]] as const) {
+      const other = structuredClone(header);
+      other.table!.id = id;
+      other.table!.title = title;
+      page.components.push(other);
+    }
+    const wrapper = mountNavigation(plan);
+    await wrapper.get(".mrp-directory-trigger").trigger("click");
+    const input = wrapper.get("input");
+    const rows = wrapper.findAll("[role=option]");
+    expect(rows).toHaveLength(3);
+    await input.trigger("keydown", { key: "ArrowDown" });
+    expect(input.attributes("aria-activedescendant")).toBe(rows[1]!.attributes("id"));
+    expect(rows[1]!.attributes("aria-selected")).toBe("true");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(wrapper.emitted("locate-target")?.[0]?.[0]).toMatchObject({ field: "heat", tableId: "output2" });
+  });
+  it("returns the result list to the first active field after filtering a scrolled directory", async () => {
+    const wrapper = navigation(105);
+    await wrapper.get(".mrp-directory-trigger").trigger("click");
+    const list = wrapper.get<HTMLElement>("[role=listbox]").element;
+    list.scrollTop = 420;
+    await wrapper.get("input").setValue("指标");
+    expect(list.scrollTop).toBe(0);
+    expect(wrapper.findAll("[role=option]")[0]!.attributes("aria-selected")).toBe("true");
+  });
+  it("reveals the retained active field when reopening the directory", async () => {
+    const wrapper = navigation(105);
+    const trigger = wrapper.get(".mrp-directory-trigger");
+    await trigger.trigger("click");
+    await wrapper.get("input").trigger("keydown", { key: "ArrowUp" });
+    await wrapper.get("input").trigger("keydown", { key: "Escape" });
+    const reveal = vi.spyOn(Element.prototype, "scrollIntoView");
+    try {
+      await trigger.trigger("click");
+      await nextTick();
+      const last = wrapper.findAll("[role=option]").at(-1)!;
+      expect(last.attributes("aria-selected")).toBe("true");
+      expect(reveal.mock.contexts[0]).toBe(last.element);
+    } finally { reveal.mockRestore(); }
   });
   it("bounds rendering for wide reports while searching every logical field", async () => {
     const wrapper = navigation(105);

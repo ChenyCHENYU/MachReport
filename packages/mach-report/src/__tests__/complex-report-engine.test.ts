@@ -5,7 +5,7 @@ import {
   getComputationMetadata,
   validateComputedFields,
 } from "../analytics/computed";
-import { aggregateRows } from "../analytics/aggregate";
+import { aggregateRows, createAggregateAccumulator } from "../analytics/aggregate";
 import {
   formatDecimal,
   parseDecimal,
@@ -196,6 +196,46 @@ describe("bounded decimal and scoped computation", () => {
       aggregateNulls: "skip",
       decimalOutput: "string",
     });
+  });
+  it("preserves a small adjustment between offsetting amounts in totals and averages", () => {
+    const samples = [1e15, 0.01, -1e15].map(amount => ({ amount, weight: 2 }));
+    const sum = createAggregateAccumulator({ op: "sum", field: "amount" });
+    sum.add(samples[0]!);
+    sum.add(samples[1]!);
+    expect(sum.value()).toBe(1e15);
+    sum.add(samples[2]!);
+    expect(sum.value()).toBe(0.01);
+    sum.add({ amount: 1 });
+    expect(sum.value()).toBe(1.01);
+    expect(aggregateRows(samples, { op: "avg", field: "amount" })).toBe(0.01 / 3);
+    expect(aggregateRows(samples, { op: "weightedAvg", field: "amount", weightField: "weight" })).toBe(0.01 / 3);
+  });
+  it("compensates both parts of a weighted average", () => {
+    const request = { op: "weightedAvg", field: "n", weightField: "w" } as const;
+    expect(aggregateRows([1e16, 1, 1].map(w => ({ w, n: 1 })), request)).toBe(1);
+  });
+  it("rejects overflowing weights instead of returning a false zero", () => {
+    const request = { op: "weightedAvg", field: "n", weightField: "w" } as const;
+    const samples = Array.from({ length: 2 }, () => ({ w: 1e308, n: 0.25 }));
+    expect(() => aggregateRows(samples, request)).toThrow(/溢出/);
+  });
+  it("retains exact decimals, zero and missing-value rules across aggregate operations", () => {
+    const samples = [null, "0", "-9007199254740993.01", "9007199254740993.04"].map(n => ({ n }));
+    const request = { field: "n", numeric: "decimal", digits: 2 } as const;
+    expect(aggregateRows(samples, { ...request, op: "sum" })).toBe("0.03");
+    expect(aggregateRows(samples, { ...request, op: "avg" })).toBe("0.01");
+    expect(aggregateRows(samples, { ...request, op: "min" })).toBe("-9007199254740993.01");
+    expect(aggregateRows(samples, { ...request, op: "max" })).toBe("9007199254740993.04");
+    expect(aggregateRows(samples, { ...request, op: "count" })).toBe(3);
+    expect(aggregateRows(samples, { op: "count", numeric: "decimal" })).toBe(4);
+  });
+  it("retains small operands in a multi-term add expression", () => {
+    const result = computeDataset([{ debit: 1e15, fee: 0.01, credit: -1e15 }], {
+      fields: [{ field: "balance", expression: { op: "add", args: [
+        { field: "debit" }, { field: "fee" }, { field: "credit" },
+      ] } }],
+    });
+    expect(result.rows[0]!.balance).toBe(0.01);
   });
   it("aggregates raw samples and decimal weights correctly", () => {
     expect(

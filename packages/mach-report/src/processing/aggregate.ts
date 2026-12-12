@@ -8,6 +8,7 @@ import {
   decimalDigits,
   type DecimalValue,
 } from "./decimal";
+import { CompensatedSum } from "./compensated-sum";
 export type AggregateOperation =
   | "sum"
   | "count"
@@ -43,6 +44,7 @@ const OPERATIONS: readonly AggregateOperation[] = [
   "max",
   "weightedAvg",
 ];
+const DECIMAL_ZERO: DecimalValue = { coefficient: 0n, scale: 0 };
 function finite(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value))
     throw new Error(
@@ -55,103 +57,79 @@ function own(row: Readonly<Record<string, unknown>>, field?: string): unknown {
     ? row[field]
     : undefined;
 }
-function numericAccumulator(request: AggregateRequest): AggregateAccumulator {
-  let count = 0,
-    sum = 0,
-    correction = 0,
-    denominator = 0,
-    min = Infinity,
-    max = -Infinity;
-  const sumValue = (value: number) => {
-    const adjusted = value - correction,
-      next = sum + adjusted;
-    correction = next - sum - adjusted;
-    sum = next;
-  };
+function countAccumulator(field?: string): AggregateAccumulator {
+  let count = 0;
   return {
     add(row) {
-      const raw = own(row, request.field);
-      if (request.op === "count") {
-        if (!request.field || raw != null) count++;
-        return;
-      }
+      if (!field || own(row, field) != null) count++;
+    },
+    value: () => count,
+  };
+}
+function numericAccumulator({ op, field, weightField }: AggregateRequest): AggregateAccumulator {
+  const sum = new CompensatedSum();
+  const weights = op === "weightedAvg" ? new CompensatedSum() : undefined;
+  let count = 0;
+  let extremum = op === "min" ? Infinity : -Infinity;
+  return {
+    add(row) {
+      const raw = own(row, field);
       if (raw == null) return;
-      const value = finite(raw),
-        weight =
-          request.op === "weightedAvg" ? own(row, request.weightField) : 1;
-      if (weight == null) return;
-      const factor = finite(weight);
-      if (request.op === "weightedAvg" && factor < 0)
-        throw new Error("加权平均的权重不能为负数");
-      if (["sum", "avg", "weightedAvg"].includes(request.op))
-        sumValue(value * factor);
-      denominator += factor;
-      min = Math.min(min, value);
-      max = Math.max(max, value);
+      const value = finite(raw);
+      if (weights) {
+        const weight = own(row, weightField);
+        if (weight == null) return;
+        const factor = finite(weight);
+        if (factor < 0) throw new Error("加权平均的权重不能为负数");
+        sum.add(value * factor);
+        weights.add(factor);
+      } else if (op === "min") extremum = Math.min(extremum, value);
+      else if (op === "max") extremum = Math.max(extremum, value);
+      else sum.add(value);
       count++;
     },
     value() {
-      if (request.op === "count") return count;
       if (!count) return null;
-      const result =
-        request.op === "min"
-          ? min
-          : request.op === "max"
-            ? max
-            : request.op === "avg"
-              ? sum / count
-              : request.op === "weightedAvg"
-                ? denominator === 0
-                  ? null
-                  : sum / denominator
-                : sum;
-      if (result !== null && !Number.isFinite(result))
-        throw new Error("聚合计算溢出");
+      if (op === "min" || op === "max") return extremum;
+      const divisor = weights?.value() ?? (op === "avg" ? count : 1);
+      if (divisor === 0) return null;
+      const result = sum.value() / divisor;
+      if (!Number.isFinite(divisor) || !Number.isFinite(result)) throw new Error("聚合计算溢出");
       return result;
     },
   };
 }
-function decimalAccumulator(request: AggregateRequest): AggregateAccumulator {
-  let count = 0,
-    sum = parseDecimal("0"),
-    weightSum = parseDecimal("0"),
-    min: DecimalValue | undefined,
-    max: DecimalValue | undefined;
+function decimalAccumulator({ op, field, weightField, digits }: AggregateRequest): AggregateAccumulator {
+  let count = 0;
+  let sum = DECIMAL_ZERO;
+  let weightSum = DECIMAL_ZERO;
+  let extremum: DecimalValue | undefined;
   return {
     add(row) {
-      const raw = own(row, request.field);
-      if (request.op === "count") {
-        if (!request.field || raw != null) count++;
-        return;
-      }
+      const raw = own(row, field);
       if (raw == null) return;
-      const weight =
-        request.op === "weightedAvg" ? own(row, request.weightField) : "1";
-      if (weight == null) return;
-      const value = parseDecimal(raw),
-        factor = parseDecimal(weight);
-      if (request.op === "weightedAvg" && factor.coefficient < 0n)
-        throw new Error("加权平均的权重不能为负数");
-      if (["sum", "avg", "weightedAvg"].includes(request.op))
+      if (op === "weightedAvg") {
+        const weight = own(row, weightField);
+        if (weight == null) return;
+        const value = parseDecimal(raw);
+        const factor = parseDecimal(weight);
+        if (factor.coefficient < 0n) throw new Error("加权平均的权重不能为负数");
         sum = addDecimal(sum, multiplyDecimal(value, factor));
-      if (request.op === "weightedAvg")
         weightSum = addDecimal(weightSum, factor);
-      if (!min || compareDecimal(value, min) < 0) min = value;
-      if (!max || compareDecimal(value, max) > 0) max = value;
+      } else if (op === "min" || op === "max") {
+        const value = parseDecimal(raw);
+        const order = extremum ? compareDecimal(value, extremum) : 0;
+        if (!extremum || (op === "min" ? order < 0 : order > 0)) extremum = value;
+      } else sum = addDecimal(sum, parseDecimal(raw));
       count++;
     },
     value() {
-      if (request.op === "count") return count;
       if (!count) return null;
-      if (request.op === "weightedAvg" && weightSum.coefficient === 0n)
-        return null;
-      let result =
-        request.op === "min" ? min! : request.op === "max" ? max! : sum;
-      if (request.op === "avg")
-        result = divideDecimal(sum, parseDecimal(count), request.digits);
-      if (request.op === "weightedAvg")
-        result = divideDecimal(sum, weightSum, request.digits);
-      return printDecimal(result, request.digits);
+      if (op === "weightedAvg" && weightSum.coefficient === 0n) return null;
+      let result = extremum ?? sum;
+      if (op === "avg") result = divideDecimal(sum, parseDecimal(count), digits);
+      if (op === "weightedAvg") result = divideDecimal(sum, weightSum, digits);
+      return printDecimal(result, digits);
     },
   };
 }
@@ -171,6 +149,7 @@ export function createAggregateAccumulator(
     throw new Error("聚合需要度量字段");
   if (request.op === "weightedAvg" && !request.weightField)
     throw new Error("加权平均需要权重字段");
+  if (request.op === "count") return countAccumulator(request.field);
   return request.numeric === "decimal"
     ? decimalAccumulator(request)
     : numericAccumulator(request);

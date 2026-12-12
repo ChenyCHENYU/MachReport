@@ -53,11 +53,15 @@ function jpegSize(bytes: Uint8Array): [number, number] {
   return invalid("JPEG has no supported dimension header.");
 }
 interface EncodedImage { encoded: string; byteLength: number; extension: "png" | "jpeg" }
+export function base64ByteLength(encoded: string): number {
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  return Math.floor((encoded.length - padding) * 3 / 4);
+}
 function imageSource(data: string, limits: typeof DEFAULTS): EncodedImage {
   if (data.length > Math.ceil(limits.maxImageBytes / 3) * 4 + 64) return budget("单张图片超过字节预算。");
   const match = /^data:image\/(png|jpe?g);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(data);
   if (!match || match[2]!.length % 4) return invalid("Image must contain valid PNG/JPEG base64 data.");
-  const encoded = match[2]!, byteLength = encoded.length / 4 * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0);
+  const encoded = match[2]!, byteLength = base64ByteLength(encoded);
   if (byteLength > limits.maxImageBytes) return budget("单张图片超过字节预算。");
   const extension = match[1]!.toLowerCase() === "png" ? "png" : "jpeg";
   return { encoded, byteLength, extension };

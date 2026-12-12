@@ -101,6 +101,16 @@ describe("Node streaming XLSX data writer", () => {
     output.stream.destroy();
   });
 
+  it.each(["History", "'Daily", "Daily'", "A\u0000B"])("rejects a non-roundtrippable sheet name %j before writing", async sheetName => {
+    const output = collectedStream();
+    const source = vi.fn(function* () { yield { id: 1 }; });
+    await expect(writeRowsToXlsx({ [Symbol.iterator]: source }, { stream: output.stream, sheetName, columns: [{ key: "id" }] }))
+      .rejects.toThrow("sheetName");
+    expect(source).not.toHaveBeenCalled();
+    expect(output.buffer()).toHaveLength(0);
+    output.stream.destroy();
+  });
+
   it("supports explicit file destinations and value projection without changing the source", async () => {
     const directory = await mkdtemp(join(tmpdir(), "mach-stream-"));
     try {
@@ -121,6 +131,22 @@ describe("Node streaming XLSX data writer", () => {
     await expect(writeRowsToXlsx(source(), { stream: output.stream, columns: [{ key: "id" }], maxRows: 1 })).rejects.toThrow("maxRows");
     expect(output.stream.destroyed).toBe(true);
     expect(closed).toBe(true);
+  });
+
+  it("keeps the validated row and batch limits while a shared configuration changes", async () => {
+    const { stream } = collectedStream();
+    const batches: number[] = [];
+    const options = {
+      stream, columns: [{ key: "id" as const }], batchSize: 1, maxRows: 2,
+      onProgress({ rowsWritten }: XlsxStreamProgress) {
+        batches.push(rowsWritten);
+        options.batchSize = 10;
+        options.maxRows = 10;
+      }
+    };
+    await expect(writeRowsToXlsx([{ id: 1 }, { id: 2 }, { id: 3 }], options)).rejects.toThrow("maxRows");
+    expect(batches).toEqual([1, 2]);
+    expect(stream.destroyed).toBe(true);
   });
 
   it("cancels a pending source read promptly even when a provider ignores the signal", async () => {
@@ -150,6 +176,34 @@ describe("Node streaming XLSX data writer", () => {
     const stream = new Writable({ write(_chunk, _encoding, callback) { callback(new Error("disk unavailable")); } });
     const rows = Array.from({ length: 300 }, (_, id) => ({ id }));
     await expect(writeRowsToXlsx(rows, { stream, columns: [{ key: "id" }], batchSize: 1 })).rejects.toThrow("disk unavailable");
+  });
+
+  it.each(["source", "finalize"])("rejects a destination ended by its owner during %s, even with a clean finish", async stage => {
+    const { stream } = collectedStream();
+    const controller = new AbortController();
+    const returned = vi.fn(async () => ({ done: true as const, value: undefined }));
+    let reads = 0;
+    const rows: AsyncIterable<{ id: number }> = {
+      [Symbol.asyncIterator]: () => ({
+        async next() {
+          if (++reads === 1) return { done: false, value: { id: 1 } };
+          stream.end();
+          if (stage === "source") return new Promise(() => {});
+          return { done: true, value: undefined };
+        },
+        return: returned
+      })
+    };
+    const outcome = writeRowsToXlsx(rows, { stream, signal: controller.signal, columns: [{ key: "id" }], batchSize: 1 })
+      .then(() => "success", error => error as Error);
+    try {
+      expect(await Promise.race([outcome, delay(500, "pending", { ref: false })])).toMatchObject({ code: "ERR_STREAM_PREMATURE_CLOSE" });
+      expect(stream.writableFinished).toBe(true);
+      expect(returned).toHaveBeenCalledExactlyOnceWith();
+    } finally {
+      controller.abort();
+      await outcome;
+    }
   });
 
   it.each(["source", "drain", "finalize"])("rejects a silent destination close while waiting for %s", async (stage) => {

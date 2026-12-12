@@ -35,6 +35,18 @@ describe("resource diagnostics preserve the requested failure and cancellation p
 });
 
 describe("Canvas preflight and observer isolation", () => {
+  it("keeps the original nested image location if the source changes during decoding", async () => {
+    const image = component();
+    const input = plan({ ...component("rect"), grid: { cells: [[{ children: [image] }]] } });
+    const onDiagnostic = vi.fn();
+    const decoder = new Error("image unavailable");
+    const imageLoader = async () => { image.imageData = ""; throw decoder; };
+    await expect(renderPlanToCanvasAsync(input, { imageLoader, onDiagnostic })).rejects.toBe(decoder);
+    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      code: "image-decode-failed", pageIndex: 0, componentIndex: 0, componentPath: [0, 0, 0]
+    }));
+  });
+
   it("rejects synchronous image strict mode and pre-aborted requests before bitmap allocation", () => {
     const create = vi.spyOn(document, "createElement"); const input = plan(component());
     expect(() => renderPlanToCanvas(input, { fidelity: "strict" })).toThrow(OutputFidelityError);

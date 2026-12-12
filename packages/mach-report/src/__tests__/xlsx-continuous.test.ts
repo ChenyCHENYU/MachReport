@@ -119,6 +119,19 @@ describe("连续完整 Excel 宽表", () => {
     expect(sheets[3]!.getCell("A3").value).toBe("00009");
   });
 
+  it("自动命名和重名后缀保留完整的 Unicode 字符，清理标题边缘引号", async () => {
+    function report(title: string) {
+      const template = createTableTemplate({ layout: "wide", title, columns: [{ header: "数量", field: "qty" }] });
+      return { template, datasets: { detail: [{ qty: 1 }] } };
+    }
+    const long = "a".repeat(30), duplicate = "b".repeat(26);
+    const source = createReportSource({ one: report(long + "📊"), two: report(duplicate + "📊"), three: report("' '物料' '") });
+    const plan = await source({ reportIds: ["one", "two", "two", "three"], params: {} });
+    const { workbook } = await reread(plan);
+    expect(workbook.worksheets.map(sheet => sheet.name)).toEqual([long, duplicate + "📊", duplicate + " (2)", "物料"]);
+    expect(workbook.worksheets[0]!.getCell("A1").value).toBe(long + "📊");
+  });
+
   it("分组、小计、总计顺序和合并保留，跨页组头不会错当重复表头", async () => {
     const template = createTableTemplate({
       layout: "wide",

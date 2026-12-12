@@ -24,6 +24,38 @@ async function create(editable: boolean | ReportEditingOptions = true, preferenc
   return { wrapper, api: api(wrapper), original, fetcher };
 }
 describe("spreadsheet interactions", () => {
+  it("keeps nested cells read-only and resolves sibling edits and search hits to the outer grid", async () => {
+    const source = plan(), save = vi.fn();
+    source.pages[0]!.components[0]!.grid!.cells[0]![1] = { children: [{
+      kind: "rect", leftMm: 0, topMm: 0, widthMm: 40, heightMm: 8,
+      grid: { cells: [[{ text: "inside" }, { text: "A" }], [{ text: "B" }, { text: "C" }]] }
+    }] };
+    const { wrapper, api: report } = await create({ save }, undefined, source);
+    const nested = wrapper.get("td td");
+    await nested.trigger("click");
+    await nested.trigger("dblclick");
+    await flushPromises();
+    expect(wrapper.find(".mrp-cell-editor").exists()).toBe(false);
+    expect(report.getSelection()?.focus).toEqual(address(0, 1));
+    expect(wrapper.findAll(".mrp-cell-focus")).toHaveLength(1);
+    expect(nested.attributes("tabindex")).toBeUndefined();
+    expect(nested.element.closest("table")?.getAttribute("role")).toBe("table");
+    expect(await report.focusCell(address(1, 1))).toBe(true);
+    const sibling = wrapper.get(".mrp-cell-focus");
+    expect(sibling.text()).toBe("002");
+    expect(document.activeElement).toBe(sibling.element);
+    await sibling.trigger("dblclick");
+    await flushPromises();
+    await wrapper.get(".mrp-cell-editor").trigger("keydown", { key: "Escape" });
+    expect(save).not.toHaveBeenCalled();
+    expect(report.getPlan()).toEqual(source);
+    await wrapper.get('button[aria-label="内容搜索"]').trigger("click");
+    await wrapper.get(".mrp-search-input").setValue("002");
+    await vi.waitFor(() => expect(wrapper.find(".mrp-hit-current").exists()).toBe(true));
+    expect(wrapper.get(".mrp-hit-current").element.closest("td")).toBe(sibling.element);
+    await wrapper.get(".mrp-search-input").setValue("inside");
+    await vi.waitFor(() => expect(nested.find(".mrp-hit-current").exists()).toBe(true));
+  });
   it("waits for the active edit before opening settings and keeps focus on a rejected save", async () => {
     let reject!: (cause: Error) => void;
     const save = vi.fn(() => new Promise<void>((_resolve, rejectSave) => { reject = rejectSave; }));
